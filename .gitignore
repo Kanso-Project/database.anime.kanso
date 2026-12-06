@@ -1,0 +1,11 @@
+# Build artifacts & persistent CI hydration cache
+dist/
+data/
+.cache/
+.seed/
+__pycache__/
+*.pyc
+*.pyo
+*.candidate.db
+*.tmp
+.pytest_cache/
