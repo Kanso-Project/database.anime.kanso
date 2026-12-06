@@ -68,7 +68,7 @@ JOBS = {
 
 class TestRenderReadmeMetrics(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.mkdtemp(prefix="otaku_readme_metrics_")
+        self.tmp = tempfile.mkdtemp(prefix="kanso_readme_metrics_")
 
     def _write(self, name, data):
         path = os.path.join(self.tmp, name)

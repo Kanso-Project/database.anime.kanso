@@ -61,9 +61,9 @@ jobs:
         uses: actions/cache@v6
         with:
           path: .cache
-          key: otaku-mappings-cache-${{ github.run_id }}
+          key: kanso-mappings-cache-${{ github.run_id }}
           restore-keys: |
-            otaku-mappings-cache-
+            kanso-mappings-cache-
 
       - name: Fetch Latest Seed Database (for monotone validation & legacy preservation)
         env:

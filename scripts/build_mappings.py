@@ -3327,7 +3327,7 @@ def build_pipeline(args):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Build enriched Otaku anime_mappings.db")
+    parser = argparse.ArgumentParser(description="Build enriched Kanso anime_mappings.db")
     parser.add_argument("--seed", default="anime_mappings.db", help="Optional baseline SQLite DB to preserve legacy fields")
     parser.add_argument("--output", default="dist/anime_mappings.db", help="Output SQLite DB path")
     parser.add_argument("--compress-xz", action="store_true", help="Also produce <output>.xz")
