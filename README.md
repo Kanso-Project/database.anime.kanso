@@ -7,21 +7,21 @@ Automated, multi-source correlated, cryptographically verified anime cross-platf
 
 [![Update & Publish Kanso Anime Mappings DB](https://github.com/Kanso-Project/database.anime.kanso/actions/workflows/update-mappings.yml/badge.svg?branch=main)](https://github.com/Kanso-Project/database.anime.kanso/actions/workflows/update-mappings.yml)
 [![Latest Release](https://img.shields.io/github/v/release/Kanso-Project/database.anime.kanso?label=latest%20release&sort=date)](https://github.com/Kanso-Project/database.anime.kanso/releases/latest)
-[![Hermetic Unit Tests](https://img.shields.io/badge/Hermetic_Unit_Tests-passed_%287s%29-brightgreen)](https://github.com/Kanso-Project/database.anime.kanso/actions/runs/47603958202)
-[![Build, Validate & Publish Mapping DB](https://img.shields.io/badge/Build%2C_Validate_%26_Publish_Mapping_DB-passed_%2832m_24s%29-brightgreen)](https://github.com/Kanso-Project/database.anime.kanso/actions/runs/47603958202)
-[![validate_mappings.py](https://img.shields.io/badge/validate__mappings.py-passed-brightgreen)](https://github.com/Kanso-Project/database.anime.kanso/actions/runs/47603958202)
+[![Hermetic Unit Tests](https://img.shields.io/badge/Hermetic_Unit_Tests-passed_%287s%29-brightgreen)](https://github.com/Kanso-Project/database.anime.kanso/actions/runs/47663925304)
+[![Build, Validate & Publish Mapping DB](https://img.shields.io/badge/Build%2C_Validate_%26_Publish_Mapping_DB-passed_%2833m_36s%29-brightgreen)](https://github.com/Kanso-Project/database.anime.kanso/actions/runs/47663925304)
+[![validate_mappings.py](https://img.shields.io/badge/validate__mappings.py-passed-brightgreen)](https://github.com/Kanso-Project/database.anime.kanso/actions/runs/47663925304)
 [![Dependabot](https://img.shields.io/badge/Dependabot-GitHub%20Actions%20weekly-blue?logo=dependabot)](.github/dependabot.yml)
 
 ---
 
 ## Pipeline Status & Metrics
 
-**CI pipeline: `Update & Publish Kanso Anime Mappings DB`, run [`#47603958202`](https://github.com/Kanso-Project/database.anime.kanso/actions/runs/47603958202), release `v2026.12.06` (built `2026-12-06T04:06:46Z`).**
+**CI pipeline: `Update & Publish Kanso Anime Mappings DB`, run [`#47663925304`](https://github.com/Kanso-Project/database.anime.kanso/actions/runs/47663925304), release `v2026.12.06` (built `2026-12-06T15:30:51Z`).**
 
 | Job | Result | Duration |
 | :--- | :---: | :---: |
 | Hermetic Unit Tests | ✅ passed | `7s` |
-| Build, Validate & Publish Mapping DB | ✅ passed | `32m 24s` |
+| Build, Validate & Publish Mapping DB | ✅ passed | `33m 36s` |
 | `validate_mappings.py` (integrity, indexes, hygiene, baseline & archives) | ✅ passed | included above |
 
 ### For End Users: what changed in `v2026.12.06` (vs `previous snapshot`)
@@ -37,14 +37,14 @@ Automated, multi-source correlated, cryptographically verified anime cross-platf
 | :--- | ---: | ---: | ---: |
 | `anibridge_v3` | n/a | `21,610` | n/a |
 | `anidb_titles` | n/a | `17,162` | n/a |
-| `anilist_catalog` | n/a | `3,738` | n/a |
+| `anilist_catalog` | n/a | `7,407` | n/a |
 | `animelists_xml` | n/a | `10,797` | n/a |
-| `anizip` | n/a | `5,850` | n/a |
+| `anizip` | n/a | `11,617` | n/a |
 | `arm` | n/a | `37,371` | n/a |
 | `fribb` | n/a | `39,845` | n/a |
-| `kitsu_catalog` | n/a | `3,600` | n/a |
+| `kitsu_catalog` | n/a | `7,200` | n/a |
 | `kometa` | n/a | `17,153` | n/a |
-| `mal_catalog` | n/a | `908` | n/a |
+| `mal_catalog` | n/a | `2,089` | n/a |
 | `mal_dubs` | n/a | `5,958` | n/a |
 | `simkl` | n/a | `14,227` | n/a |
 | `trakt` | n/a | `13,561` | n/a |
@@ -55,11 +55,11 @@ Automated, multi-source correlated, cryptographically verified anime cross-platf
 | Metric | Previous | Current | Delta |
 | :--- | ---: | ---: | ---: |
 | `total_rows` (Total rows) | n/a | `32,320` | n/a |
-| `alias_count` (Aliases) | n/a | `39,732` | n/a |
-| `franchise_link_count` (Franchise links) | n/a | `24,848` | n/a |
-| `schedule_id_count` (Schedule IDs) | n/a | `27,183` | n/a |
+| `alias_count` (Aliases) | n/a | `45,048` | n/a |
+| `franchise_link_count` (Franchise links) | n/a | `24,854` | n/a |
+| `schedule_id_count` (Schedule IDs) | n/a | `27,182` | n/a |
 | `rule_count` (TVDB / cour rules) | n/a | `11,742` | n/a |
-| `filler_range_count` (Filler ranges) | n/a | `1,322` | n/a |
+| `filler_range_count` (Filler ranges) | n/a | `1,326` | n/a |
 
 
 Full per-build numbers are published with every release in `manifest.json` and `correlation_report.json`.
