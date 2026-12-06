@@ -183,7 +183,7 @@ def build_job_table(jobs, run_url, run_id):
     if not jobs:
         return "_Job details unavailable for this run._"
     lines = [
-        f"| Job | Result | Duration |",
+        "| Job | Result | Duration |",
         "| :--- | :---: | :---: |",
     ]
     for job in jobs:

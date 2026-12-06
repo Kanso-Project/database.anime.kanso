@@ -414,7 +414,7 @@ def validate_metadata_database(meta_db_path, min_rows=30000):
         if nat_cnt < 24000:
             errors.append(f"metadata DB title_native coverage too low: {nat_cnt}")
         if coo_cnt <= 0:
-            errors.append(f"metadata DB country_of_origin coverage is 0")
+            errors.append("metadata DB country_of_origin coverage is 0")
         if bad_dates > 0:
             errors.append(f"metadata DB has {bad_dates} rows with end_date < start_date")
         if ext_cnt != cnt:
