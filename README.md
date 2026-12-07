@@ -7,60 +7,63 @@ Automated, multi-source correlated, cryptographically verified anime cross-platf
 
 [![Update & Publish Kanso Anime Mappings DB](https://github.com/Kanso-Project/database.anime.kanso/actions/workflows/update-mappings.yml/badge.svg?branch=main)](https://github.com/Kanso-Project/database.anime.kanso/actions/workflows/update-mappings.yml)
 [![Latest Release](https://img.shields.io/github/v/release/Kanso-Project/database.anime.kanso?label=latest%20release&sort=date)](https://github.com/Kanso-Project/database.anime.kanso/releases/latest)
-[![Hermetic Unit Tests](https://img.shields.io/badge/Hermetic_Unit_Tests-passed_%287s%29-brightgreen)](https://github.com/Kanso-Project/database.anime.kanso/actions/runs/47663925304)
-[![Build, Validate & Publish Mapping DB](https://img.shields.io/badge/Build%2C_Validate_%26_Publish_Mapping_DB-passed_%2833m_36s%29-brightgreen)](https://github.com/Kanso-Project/database.anime.kanso/actions/runs/47663925304)
-[![validate_mappings.py](https://img.shields.io/badge/validate__mappings.py-passed-brightgreen)](https://github.com/Kanso-Project/database.anime.kanso/actions/runs/47663925304)
+[![Hermetic Unit Tests](https://img.shields.io/badge/Hermetic_Unit_Tests-passed_%285s%29-brightgreen)](https://github.com/Kanso-Project/database.anime.kanso/actions/runs/47885486184)
+[![Build, Validate & Publish Mapping DB](https://img.shields.io/badge/Build%2C_Validate_%26_Publish_Mapping_DB-passed_%2833m_24s%29-brightgreen)](https://github.com/Kanso-Project/database.anime.kanso/actions/runs/47885486184)
+[![validate_mappings.py](https://img.shields.io/badge/validate__mappings.py-passed-brightgreen)](https://github.com/Kanso-Project/database.anime.kanso/actions/runs/47885486184)
 [![Dependabot](https://img.shields.io/badge/Dependabot-GitHub%20Actions%20weekly-blue?logo=dependabot)](.github/dependabot.yml)
 
 ---
 
 ## Pipeline Status & Metrics
 
-**CI pipeline: `Update & Publish Kanso Anime Mappings DB`, run [`#47663925304`](https://github.com/Kanso-Project/database.anime.kanso/actions/runs/47663925304), release `v2026.12.06` (built `2026-12-06T15:30:51Z`).**
+**CI pipeline: `Update & Publish Kanso Anime Mappings DB`, run [`#47885486184`](https://github.com/Kanso-Project/database.anime.kanso/actions/runs/47885486184), release `v2026.12.07` (built `2026-12-07T18:33:25Z`).**
 
 | Job | Result | Duration |
 | :--- | :---: | :---: |
-| Hermetic Unit Tests | ✅ passed | `7s` |
-| Build, Validate & Publish Mapping DB | ✅ passed | `33m 36s` |
+| Hermetic Unit Tests | ✅ passed | `5s` |
+| Build, Validate & Publish Mapping DB | ✅ passed | `33m 24s` |
 | `validate_mappings.py` (integrity, indexes, hygiene, baseline & archives) | ✅ passed | included above |
 
-### For End Users: what changed in `v2026.12.06` (vs `previous snapshot`)
+### For End Users: what changed in `v2026.12.07` (vs `v2026.12.06`)
 
-- Current release `v2026.12.06` contains **32,320** anime titles.
-- A previous snapshot was not available to compare against.
+- Title count unchanged at **32,320**.
+- **More complete lookups** (cross-site links, titles, studios, genres): English titles `+5`.
+- **Search and navigation:** title aliases `+3,490`.
+- Nothing was removed or downgraded versus the previous snapshot.
 
-### For Curious Developers: pipeline metrics (`previous snapshot` → `v2026.12.06`)
+### For Curious Developers: pipeline metrics (`v2026.12.06` → `v2026.12.07`)
 
 **Upstream collection (per-service Tier 1 databases):**
 
 | Service DB | Previous | Current | Delta |
 | :--- | ---: | ---: | ---: |
-| `anibridge_v3` | n/a | `21,610` | n/a |
-| `anidb_titles` | n/a | `17,162` | n/a |
-| `anilist_catalog` | n/a | `7,407` | n/a |
-| `animelists_xml` | n/a | `10,797` | n/a |
-| `anizip` | n/a | `11,617` | n/a |
-| `arm` | n/a | `37,371` | n/a |
-| `fribb` | n/a | `39,845` | n/a |
-| `kitsu_catalog` | n/a | `7,200` | n/a |
-| `kometa` | n/a | `17,153` | n/a |
-| `mal_catalog` | n/a | `2,089` | n/a |
-| `mal_dubs` | n/a | `5,958` | n/a |
-| `simkl` | n/a | `14,227` | n/a |
-| `trakt` | n/a | `13,561` | n/a |
-| `wikidata` | n/a | `38,906` | n/a |
+| `anibridge_v3` | `21,610` | `21,610` | `0` |
+| `anidb_titles` | `17,162` | `17,165` | `+3` |
+| `anilist_catalog` | `7,407` | `11,032` | `+3,625` |
+| `animelists_xml` | `10,797` | `10,797` | `0` |
+| `anizip` | `11,617` | `17,403` | `+5,786` |
+| `arm` | `37,371` | `37,371` | `0` |
+| `fribb` | `39,845` | `39,845` | `0` |
+| `kitsu_catalog` | `7,200` | `10,800` | `+3,600` |
+| `kometa` | `17,153` | `17,153` | `0` |
+| `mal_catalog` | `2,089` | `3,265` | `+1,176` |
+| `mal_dubs` | `5,958` | `5,958` | `0` |
+| `simkl` | `14,227` | `14,227` | `0` |
+| `trakt` | `13,561` | `13,561` | `0` |
+| `wikidata` | `38,906` | `38,952` | `+46` |
 
 **Combined output (`anime_mappings.db` + `anime_metadata.db`):**
 
 | Metric | Previous | Current | Delta |
 | :--- | ---: | ---: | ---: |
-| `total_rows` (Total rows) | n/a | `32,320` | n/a |
-| `alias_count` (Aliases) | n/a | `45,048` | n/a |
-| `franchise_link_count` (Franchise links) | n/a | `24,854` | n/a |
-| `schedule_id_count` (Schedule IDs) | n/a | `27,182` | n/a |
-| `rule_count` (TVDB / cour rules) | n/a | `11,742` | n/a |
-| `filler_range_count` (Filler ranges) | n/a | `1,326` | n/a |
+| `total_rows` (Total rows) | `32,320` | `32,320` | `0` |
+| `alias_count` (Aliases) | `45,048` | `48,538` | `+3,490` |
+| `franchise_link_count` (Franchise links) | `24,854` | `24,854` | `0` |
+| `schedule_id_count` (Schedule IDs) | `27,182` | `27,182` | `0` |
+| `rule_count` (TVDB / cour rules) | `11,742` | `11,742` | `0` |
+| `filler_range_count` (Filler ranges) | `1,326` | `1,326` | `0` |
 
+**Coverage changes:** `title_english` `+5`.
 
 Full per-build numbers are published with every release in `manifest.json` and `correlation_report.json`.
 <!-- PIPELINE-METRICS:END -->
