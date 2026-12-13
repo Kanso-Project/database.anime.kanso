@@ -1347,7 +1347,15 @@ def _anizip_row_from_dict(mid, d):
     )
 
 
-def harvest_trakt_anizip_simkl_filler(data_dir, cache_dir, seed_db_path, max_anizip_items=600, fetch_live_filler=True):
+def harvest_trakt_anizip_simkl_filler(
+    data_dir,
+    cache_dir,
+    seed_db_path,
+    max_anizip_items=600,
+    fetch_live_filler=True,
+    max_trakt_items=300,
+    max_simkl_items=300,
+):
     """Harvest Trakt, AniZip, Simkl, and AnimeFillerList into their dedicated per-service databases."""
     import concurrent.futures
 
@@ -1427,6 +1435,33 @@ def harvest_trakt_anizip_simkl_filler(data_dir, cache_dir, seed_db_path, max_ani
                 )
         except Exception:
             pass
+    if max_trakt_items > 0 and bm.TRAKT_CLIENT_ID:
+        cand_recs = {}
+        for mid, r in sorted(seed_rows.items(), key=lambda kv: (0 if kv[0] >= 55000 else 1, -kv[0])):
+            if mid in trakt_map:
+                continue
+            if not (r.get("imdb_id") or r.get("thetvdb_id") or r.get("themoviedb_id") or r.get("mal_title")):
+                continue
+            cand_recs[mid] = dict(r)
+            if len(cand_recs) >= max_trakt_items * 2:
+                break
+        if cand_recs:
+            print(f"[Trakt] Live-harvesting up to {max_trakt_items:,} missing Trakt mappings...", flush=True)
+            bm.hydrate_trakt_ids(cand_recs, cache, max_items=max_trakt_items, deadline=time.time() + 120.0)
+            for mid, rec in cand_recs.items():
+                tid = bm.parse_pos_int(rec.get("trakt_id"))
+                if tid:
+                    trakt_map[mid] = (
+                        mid,
+                        tid,
+                        rec.get("trakt_slug") or slug_by_mal.get(mid),
+                        rec.get("global_media_type"),
+                        bm.parse_pos_int(rec.get("thetvdb_id")),
+                        bm.parse_pos_int(rec.get("themoviedb_id")),
+                        bm.clean_imdb_id(rec.get("imdb_id")),
+                        "trakt_api",
+                    )
+
     for mid, row in list(trakt_map.items()):
         if not row[2] and mid in slug_by_mal:
             trakt_map[mid] = (row[0], row[1], slug_by_mal[mid], row[3], row[4], row[5], row[6], row[7])
@@ -1569,6 +1604,50 @@ def harvest_trakt_anizip_simkl_filler(data_dir, cache_dir, seed_db_path, max_ani
             )
         except Exception:
             pass
+    if max_simkl_items > 0 and bm.SIMKL_CLIENT_ID:
+        simkl_cands = [
+            mid for mid in sorted(seed_rows.keys(), key=lambda m: (0 if m >= 55000 else 1, -m))
+            if mid not in simkl_map
+            and cache.get("simkl", mid, max_age_seconds=30 * 86400) != {}
+        ][:max_simkl_items]
+        if simkl_cands:
+            print(f"[Simkl] Live-harvesting {len(simkl_cands):,} missing Simkl mappings...", flush=True)
+            sk_deadline = time.time() + 90.0
+            sk_fetched = 0
+            for mid in simkl_cands:
+                if time.time() >= sk_deadline:
+                    break
+                sk = bm._fetch_simkl_record(mid)
+                if sk is None:
+                    cache.set("simkl", mid, {})
+                    continue
+                cache.set("simkl", mid, sk)
+                ids = sk.get("ids") if isinstance(sk.get("ids"), dict) else {}
+                sid = bm.parse_pos_int(ids.get("simkl") or ids.get("simkl_id") or sk.get("simkl_id"))
+                if not sid:
+                    continue
+                st_list = [str(s.get("name")).strip() for s in (sk.get("studios") or []) if isinstance(s, dict) and s.get("name")]
+                simkl_map[mid] = (
+                    mid,
+                    sid,
+                    bm.parse_pos_int(ids.get("anidb")),
+                    bm.parse_pos_int(ids.get("tvdb")),
+                    bm.parse_pos_int(ids.get("tmdb")),
+                    bm.clean_imdb_id(ids.get("imdb")),
+                    (sk.get("title") or "").strip() or None,
+                    (sk.get("en_title") or "").strip() or None,
+                    bm.parse_pos_int(sk.get("year")),
+                    normalize_media_type(sk.get("anime_type") or sk.get("type")),
+                    bm.parse_pos_int(sk.get("total_episodes")),
+                    str(sk.get("status") or "").upper() or None,
+                    _extract_genres(sk.get("genres")),
+                    ",".join(dict.fromkeys(st_list)) if st_list else None,
+                    "simkl_api",
+                )
+                sk_fetched += 1
+                time.sleep(0.12)
+            print(f"[Simkl] Live-harvested {sk_fetched:,} new records (total {len(simkl_map):,})", flush=True)
+
     conn = _init_service_db(simkl_db, "Simkl API", "https://api.simkl.com")
     conn.execute(
         """
@@ -2128,6 +2207,8 @@ def main():
     parser.add_argument("--max-anilist-batches", type=int, default=200, help="Max 250-ID AniList GraphQL batches per run")
     parser.add_argument("--max-kitsu-batches", type=int, default=180, help="Max 20-ID Kitsu Edge API batches per run")
     parser.add_argument("--max-anizip-items", type=int, default=600, help="Max live AniZip lookups per run")
+    parser.add_argument("--max-trakt-items", type=int, default=300, help="Max live Trakt delta lookups per run (requires TRAKT_CLIENT_ID)")
+    parser.add_argument("--max-simkl-items", type=int, default=300, help="Max live Simkl delta lookups per run")
     parser.add_argument("--max-mal-items", type=int, default=1200, help="Max live Jikan/MAL catalog lookups per run")
     parser.add_argument("--skip-live-filler", action="store_true", help="Skip live AnimeFillerList /shows crawl")
     parser.add_argument("--only-anilist", action="store_true", help="Only run AniList catalog harvester")
@@ -2157,6 +2238,8 @@ def main():
             args.seed,
             max_anizip_items=args.max_anizip_items,
             fetch_live_filler=not args.skip_live_filler,
+            max_trakt_items=args.max_trakt_items,
+            max_simkl_items=args.max_simkl_items,
         )
         harvest_mal_catalog(args.data_dir, args.cache_dir, args.seed, max_items=args.max_mal_items)
     harvest_anilist_catalog(args.data_dir, args.cache_dir, args.seed, max_http_batches=args.max_anilist_batches)

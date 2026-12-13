@@ -512,7 +512,7 @@ class TestMappingsPipeline(unittest.TestCase):
                 aliases_700 = {r["title"] for r in conn.execute("SELECT title FROM anime_aliases WHERE mal_id=700")}
                 self.assertNotIn("000", aliases_700)
                 self.assertIn("Legacy Saga Full English Title & Extra", aliases_700)
-                self.assertEqual(manifest["schema_version"], "2.6")
+                self.assertEqual(manifest["schema_version"], "2.8")
                 self.assertEqual(manifest["filler_show_count"], 3)
                 self.assertEqual(manifest["filler_range_count"], 6)
                 like_plan = " | ".join(
@@ -802,6 +802,127 @@ class TestMappingsPipeline(unittest.TestCase):
             "countryOfOrigin": "JP",
             "trailer": None,
         }))
+
+    def test_v28_phantom_mal_pruning_dub_status_html_and_pic_hygiene(self):
+        # 1. Picture & synopsis cleaners
+        self.assertIsNone(correlate_mappings._clean_picture_url("pics/no_pic.png"))
+        self.assertIsNone(correlate_mappings._clean_picture_url("primary/haru-no-kaze-1.jpg"))
+        self.assertEqual(correlate_mappings._clean_picture_url("1689/108450.jpg"), "1689/108450.jpg")
+        self.assertEqual(
+            correlate_mappings._clean_picture_url("https://s4.anilist.co/file/cover.jpg"),
+            "https://s4.anilist.co/file/cover.jpg",
+        )
+        self.assertEqual(
+            correlate_mappings._clean_synopsis("Line 1<br><i>Italic</i> &amp; text"),
+            "Line 1\nItalic & text",
+        )
+        self.assertEqual(build_mappings.SCHEMA_VERSION, "2.8")
+
+        # 2. End-to-end correlate_all_services: phantom mal_id > max_auth + 5000 pruned,
+        #    is_incomplete_dub -> 'INCOMPLETE', non-movie NULL-tvdb rule pruned while MOVIE S0 kept.
+        with tempfile.TemporaryDirectory() as td:
+            data_dir = os.path.join(td, "data")
+            os.makedirs(data_dir)
+            # Fribb DB (authoritative) with mal_id=60787 (real Xingchen Bian 6) and mal_id=5 (movie)
+            f_conn = sqlite3.connect(os.path.join(data_dir, "anime_metadata_fribb_ids.db"))
+            f_conn.execute(
+                "CREATE TABLE fribb_entries (mal_id INTEGER, anilist_id INTEGER, kitsu_id INTEGER, "
+                "anidb_id INTEGER, simkl_id INTEGER, thetvdb_id INTEGER, themoviedb_id INTEGER, "
+                "imdb_id TEXT, livechart_id INTEGER, anisearch_id INTEGER, anime_planet_id TEXT, "
+                "animenewsnetwork_id INTEGER, animecountdown_id INTEGER, type TEXT)"
+            )
+            f_conn.execute("INSERT INTO fribb_entries VALUES (60787, 168082, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, 'ONA')")
+            f_conn.execute("INSERT INTO fribb_entries VALUES (5, 5, NULL, NULL, NULL, NULL, 11299, 'tt0275277', NULL, NULL, NULL, NULL, NULL, 'MOVIE')")
+            f_conn.commit()
+            f_conn.close()
+
+            # Wikidata DB injecting phantom typo mal_id=607871 sharing anilist_id=168082
+            w_conn = sqlite3.connect(os.path.join(data_dir, "anime_metadata_wikidata_ids.db"))
+            w_conn.execute(
+                "CREATE TABLE wikidata_entries (mal_id INTEGER, anilist_id INTEGER, anidb_id INTEGER, "
+                "kitsu_id INTEGER, thetvdb_id INTEGER, themoviedb_id INTEGER, imdb_id TEXT, "
+                "trakt_slug TEXT, start_date TEXT, title_en TEXT)"
+            )
+            w_conn.execute("INSERT INTO wikidata_entries VALUES (607871, 168082, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL)")
+            w_conn.commit()
+            w_conn.close()
+
+            # MAL-Dubs DB using real harvest_services column name 'is_incomplete_dub'
+            d_conn = sqlite3.connect(os.path.join(data_dir, "anime_metadata_mal_dubs.db"))
+            d_conn.execute("CREATE TABLE mal_dubs (mal_id INTEGER PRIMARY KEY, is_dubbed INTEGER NOT NULL, is_incomplete_dub INTEGER NOT NULL)")
+            d_conn.execute("INSERT INTO mal_dubs VALUES (60787, 0, 1)")
+            d_conn.execute("INSERT INTO mal_dubs VALUES (5, 1, 0)")
+            d_conn.commit()
+            d_conn.close()
+
+            # AniList catalog with HTML synopsis & picture
+            a_conn = sqlite3.connect(os.path.join(data_dir, "anime_metadata_anilist_catalog.db"))
+            a_conn.execute(
+                "CREATE TABLE anilist_media (anilist_id INTEGER PRIMARY KEY, mal_id INTEGER, title_romaji TEXT, "
+                "title_english TEXT, title_native TEXT, title_user_preferred TEXT, synonyms_json TEXT, "
+                "format TEXT, status TEXT, episodes INTEGER, duration INTEGER, season TEXT, season_year INTEGER, "
+                "start_date TEXT, end_date TEXT, genres_csv TEXT, studios_csv TEXT, cover_image_large TEXT, "
+                "cover_image_medium TEXT, banner_image TEXT, synopsis TEXT, trailer_yt_id TEXT, country_of_origin TEXT)"
+            )
+            a_conn.execute(
+                "INSERT INTO anilist_media VALUES (168082, 60787, 'Xingchen Bian 6', 'Stellar Transformations 6', "
+                "'星辰变', 'Xingchen Bian 6', '[]', 'ONA', 'FINISHED', 28, 24, 'SPRING', 2025, '2025-04-01', '2025-07-01', "
+                "'Action', 'Studio', 'https://s4.anilist.co/xb6.jpg', NULL, NULL, 'Line1<br><i>Hero</i>', 'yt123', 'CN')"
+            )
+            a_conn.execute(
+                "INSERT INTO anilist_media VALUES (5, 5, 'Cowboy Bebop: Tengoku no Tobira', 'Cowboy Bebop: The Movie', "
+                "'カウボーイビバップ', 'Cowboy Bebop', '[]', 'MOVIE', 'FINISHED', 1, 115, 'FALL', 2001, '2001-09-01', '2001-09-01', "
+                "'Action', 'Bones', 'https://s4.anilist.co/cb.jpg', NULL, NULL, 'Movie<br>Plot', NULL, 'JP')"
+            )
+            a_conn.execute("CREATE TABLE anilist_relations (from_mal_id INTEGER, to_mal_id INTEGER, relation_type TEXT)")
+            a_conn.commit()
+            a_conn.close()
+
+            # AniBridge rules: 1 MOVIE S0 rule (keep) + 1 ONA rule with NULL anime.thetvdb_id (prune)
+            ab_conn = sqlite3.connect(os.path.join(data_dir, "anime_metadata_anibridge_mappings.db"))
+            ab_conn.execute("CREATE TABLE anibridge_mal_summary (mal_id INTEGER PRIMARY KEY, anilist_id INTEGER, anidb_id INTEGER, anidb_scope TEXT, thetvdb_id INTEGER, thetvdb_season INTEGER, themoviedb_id INTEGER, tmdb_movie_id INTEGER, imdb_id TEXT)")
+            ab_conn.execute(
+                "CREATE TABLE anibridge_tvdb_rules (mal_id INTEGER, tvdb_id INTEGER, season INTEGER, part INTEGER, "
+                "rule_type TEXT, range_start INTEGER, range_end INTEGER, ep_start INTEGER, source TEXT)"
+            )
+            ab_conn.execute("INSERT INTO anibridge_tvdb_rules VALUES (5, 76885, 0, 1, 'explicit', 3, 3, 1, 'anibridge_v3')")
+            ab_conn.execute("INSERT INTO anibridge_tvdb_rules VALUES (60787, 99999, 1, 1, 'explicit', 1, 28, 1, 'anibridge_v3')")
+            ab_conn.execute("CREATE TABLE anibridge_secondary_tvdb_rules (source_provider TEXT, source_id INTEGER, tvdb_id INTEGER, season INTEGER, part INTEGER, rule_type TEXT, range_start INTEGER, range_end INTEGER, ep_start INTEGER)")
+            ab_conn.execute("CREATE TABLE anibridge_tmdb_rules (mal_id INTEGER, season INTEGER, part INTEGER, rule_type TEXT, range_start INTEGER, range_end INTEGER, ep_start INTEGER)")
+            ab_conn.commit()
+            ab_conn.close()
+
+            # Seed DB injecting phantom mal_id=168082 and placeholder pics/no_pic.png
+            seed_db = os.path.join(td, "seed.db")
+            s_conn = sqlite3.connect(seed_db)
+            s_conn.execute("CREATE TABLE anime (mal_id INTEGER PRIMARY KEY, anilist_id INTEGER, mal_title TEXT, mal_picture TEXT)")
+            s_conn.execute("INSERT INTO anime VALUES (168082, 168082, 'Xingchen Bian 6', 'pics/no_pic.png')")
+            s_conn.execute("INSERT INTO anime VALUES (60787, 168082, 'Xingchen Bian 6', 'pics/no_pic.png')")
+            s_conn.commit()
+            s_conn.close()
+
+            out_map = os.path.join(td, "anime_mappings.db")
+            out_meta = os.path.join(td, "anime_metadata.db")
+            rep = os.path.join(td, "report.json")
+            with unittest.mock.patch.object(build_mappings, "hydrate_and_map_filler_ranges", return_value=([], 0)):
+                correlate_mappings.correlate_all_services(data_dir, seed_db, out_map, out_meta, rep, compress_xz=False)
+
+            mc = sqlite3.connect(out_map)
+            mids = {r[0] for r in mc.execute("SELECT mal_id FROM anime").fetchall()}
+            self.assertEqual(mids, {5, 60787})  # Both 168082 and 607871 pruned!
+            pic_60787 = mc.execute("SELECT mal_picture FROM anime WHERE mal_id=60787").fetchone()[0]
+            self.assertEqual(pic_60787, "https://s4.anilist.co/xb6.jpg")
+            rules = mc.execute("SELECT mal_id, season FROM tvdb_rules").fetchall()
+            self.assertEqual(rules, [(5, 0)])  # MOVIE S0 kept, ONA NULL-tvdb pruned!
+            mc.close()
+
+            md = sqlite3.connect(out_meta)
+            dub_60787 = md.execute("SELECT dub_status, synopsis FROM anime_metadata WHERE mal_id=60787").fetchone()
+            dub_5 = md.execute("SELECT dub_status FROM anime_metadata WHERE mal_id=5").fetchone()[0]
+            self.assertEqual(dub_60787[0], "INCOMPLETE")
+            self.assertEqual(dub_60787[1], "Line1\nHero")
+            self.assertEqual(dub_5, "COMPLETE")
+            md.close()
 
 
 if __name__ == "__main__":

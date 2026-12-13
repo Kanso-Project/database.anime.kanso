@@ -26,9 +26,11 @@ Produces:
 import argparse
 import collections
 import datetime
+import html as html_lib
 import json
 import lzma
 import os
+import re
 import shutil
 import sqlite3
 import sys
@@ -39,6 +41,39 @@ if _SCRIPT_DIR not in sys.path:
     sys.path.insert(0, _SCRIPT_DIR)
 
 import build_mappings as bm  # noqa: E402
+
+
+_MAL_PIC_REL_RE = re.compile(r"^\d+/\d+\.(?:jpg|jpeg|png|webp)$", re.IGNORECASE)
+_HTML_BR_RE = re.compile(r"<br\s*/?>", re.IGNORECASE)
+_HTML_TAG_RE = re.compile(r"</?(?:i|b|em|strong|p|span|a|div|ul|ol|li|u|sub|sup)(?:\s[^>]*)?>", re.IGNORECASE)
+
+
+def _clean_picture_url(val):
+    """Return a valid absolute URL or canonical MAL CDN relative suffix, else None."""
+    s = str(val or "").strip()
+    if not s:
+        return None
+    low = s.lower()
+    if "no_pic" in low or low.startswith(("pics/", "primary/")):
+        return None
+    if low.startswith(("http://", "https://")):
+        return s
+    if _MAL_PIC_REL_RE.match(s):
+        return s
+    return None
+
+
+def _clean_synopsis(val):
+    """Strip residual HTML tags/entities and collapse excessive whitespace from synopses."""
+    if not val:
+        return None
+    s = html_lib.unescape(str(val))
+    s = _HTML_BR_RE.sub("\n", s)
+    s = _HTML_TAG_RE.sub("", s)
+    s = re.sub(r"[ \t]+\n", "\n", s)
+    s = re.sub(r"\n{3,}", "\n\n", s)
+    s = s.strip()
+    return s or None
 
 
 def _ro_conn(path):
@@ -227,8 +262,9 @@ def correlate_all_services(data_dir, seed_path, output_mappings_path, output_met
     if os.path.isfile(p):
         c = _ro_conn(p)
         cols = {r[1] for r in c.execute("PRAGMA table_info(mal_dubs)")}
-        if "is_incomplete" in cols:
-            rows = c.execute("SELECT mal_id, is_incomplete FROM mal_dubs").fetchall()
+        inc_col = "is_incomplete_dub" if "is_incomplete_dub" in cols else ("is_incomplete" if "is_incomplete" in cols else None)
+        if inc_col:
+            rows = c.execute(f"SELECT mal_id, {inc_col} FROM mal_dubs").fetchall()
             for mid, inc in rows:
                 dubs_set.add(mid)
                 dubs_status_map[mid] = "INCOMPLETE" if inc else "COMPLETE"
@@ -337,20 +373,48 @@ def correlate_all_services(data_dir, seed_path, output_mappings_path, output_met
                 mal_by_id[int(d["mal_id"])] = d
         c.close()
 
-    # 2. Build the complete universe of MAL IDs from active sources + seed
-    all_mal_ids = sorted(
-        seed_ids
-        | set(fribb_by_mal.keys())
+    # 2. Build the complete universe of MAL IDs from active sources + seed,
+    #    filtering phantom high-ID leaks (e.g. AniList IDs or Wikidata typos in mal_id).
+    auth_mal_ids = (
+        set(fribb_by_mal.keys())
         | set(arm_by_mal.keys())
         | set(kometa_by_mal_1to1.keys())
         | set(anibridge_by_mal.keys())
-        | set(wikidata_by_mal.keys())
         | set(anilist_by_mal.keys())
         | set(mal_by_id.keys())
+    )
+    max_auth_mal = max(auth_mal_ids) if auth_mal_ids else 0
+    auth_anilist_to_mal = {}
+    for _src in (anilist_by_mal, anibridge_by_mal, fribb_by_mal, arm_by_mal):
+        for _mid, _d in _src.items():
+            _al = _d.get("anilist_id")
+            if _al and _al not in auth_anilist_to_mal:
+                auth_anilist_to_mal[_al] = _mid
+
+    raw_mal_ids = sorted(
+        seed_ids
+        | auth_mal_ids
+        | set(wikidata_by_mal.keys())
         | set(trakt_by_mal.keys())
         | set(anizip_by_mal.keys())
         | set(simkl_by_mal.keys())
     )
+    all_mal_ids = []
+    pruned_phantom_mids = 0
+    for mid in raw_mal_ids:
+        if mid not in auth_mal_ids:
+            if max_auth_mal and mid > max_auth_mal + 5000:
+                pruned_phantom_mids += 1
+                continue
+            cand_al = (
+                (wikidata_by_mal.get(mid) or {}).get("anilist_id")
+                or (seed_records.get(mid) or {}).get("anilist_id")
+            )
+            if cand_al and cand_al in auth_anilist_to_mal and auth_anilist_to_mal[cand_al] != mid:
+                if mid == cand_al or (max_auth_mal and mid > max_auth_mal):
+                    pruned_phantom_mids += 1
+                    continue
+        all_mal_ids.append(mid)
 
     records = {}
     provenance = collections.defaultdict(dict)
@@ -640,20 +704,25 @@ def correlate_all_services(data_dir, seed_path, output_mappings_path, output_met
         elif sm_api.get("studios_csv"):
             rec["studios"] = sm_api["studios_csv"]
 
+        rec["mal_picture"] = _clean_picture_url(rec.get("mal_picture"))
         if not rec.get("mal_picture"):
-            rec["mal_picture"] = (
-                ml_rec.get("picture_url")
-                or al_rec.get("cover_image_large")
-                or al_rec.get("cover_image_medium")
-                or kt_rec.get("poster_image")
-            )
+            for cand_pic in (
+                ml_rec.get("picture_url"),
+                al_rec.get("cover_image_large"),
+                al_rec.get("cover_image_medium"),
+                kt_rec.get("poster_image"),
+            ):
+                cleaned_pic = _clean_picture_url(cand_pic)
+                if cleaned_pic:
+                    rec["mal_picture"] = cleaned_pic
+                    break
 
         # Rich Metadata for dist/anime_metadata.db (100% consumption of Tier-1 columns)
         t_native = al_rec.get("title_native") or ml_rec.get("title_japanese") or kt_rec.get("title_ja") or adb_t.get("official_ja")
         end_date = al_rec.get("end_date") or ml_rec.get("end_date") or kt_rec.get("end_date")
         if end_date and rec.get("start_date") and end_date < rec["start_date"]:
             end_date = None
-        synopsis = al_rec.get("synopsis") or ml_rec.get("synopsis") or kt_rec.get("synopsis")
+        synopsis = _clean_synopsis(al_rec.get("synopsis") or ml_rec.get("synopsis") or kt_rec.get("synopsis"))
         age_rating = ml_rec.get("age_rating") or kt_rec.get("age_rating")
         banner_image = al_rec.get("banner_image") or kt_rec.get("banner_image")
         trailer_yt_id = al_rec.get("trailer_yt_id") or ml_rec.get("trailer_yt_id") or kt_rec.get("trailer_yt_id")
@@ -1051,6 +1120,19 @@ def correlate_all_services(data_dir, seed_path, output_mappings_path, output_met
                 })
 
     # Fallback TMDB range rules for shows with no TVDB rules
+    # Option A hygiene: keep MOVIE Season-0 TVDB rules (for season-pack special matching)
+    # while pruning non-movie rules whose anime.thetvdb_id is NULL.
+    all_rules = [
+        rl for rl in all_rules
+        if (
+            rl.get("source") == "anibridge_v3_tmdb"
+            or records[rl["mal_id"]].get("thetvdb_id") is not None
+            or (
+                records[rl["mal_id"]].get("anime_media_type") == "MOVIE"
+                and int(rl.get("season") if rl.get("season") is not None else -1) == 0
+            )
+        )
+    ]
     tvdb_rule_mids = {rl["mal_id"] for rl in all_rules}
     for rl in anibridge_tmdb_rules:
         mid = rl["mal_id"]

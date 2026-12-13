@@ -307,6 +307,34 @@ def validate_database(
             ).fetchone()[0]
             if mismatched_tvdb:
                 errors.append(f"tvdb_rules contains {mismatched_tvdb} rows disagreeing with anime.thetvdb_id")
+            non_movie_null_tvdb = conn.execute(
+                "SELECT COUNT(*) FROM tvdb_rules r JOIN anime a ON a.mal_id = r.mal_id "
+                "WHERE r.source NOT LIKE '%tmdb%' AND a.thetvdb_id IS NULL "
+                "AND NOT (UPPER(COALESCE(a.anime_media_type, '')) = 'MOVIE' AND r.season = 0)"
+            ).fetchone()[0]
+            if non_movie_null_tvdb:
+                errors.append(f"tvdb_rules contains {non_movie_null_tvdb} non-movie/non-S0 rows with NULL anime.thetvdb_id")
+
+        # Phantom mal_id outlier & placeholder picture hygiene
+        if total_rows >= 1000:
+            p99_row = conn.execute(
+                "SELECT mal_id FROM anime ORDER BY mal_id ASC LIMIT 1 OFFSET ?",
+                (max(0, int(total_rows * 0.99) - 1),),
+            ).fetchone()
+            p99_mal = int(p99_row[0]) if p99_row else 0
+            if p99_mal > 0:
+                outliers = conn.execute(
+                    "SELECT COUNT(*) FROM anime WHERE mal_id > ?",
+                    (p99_mal + 25000,),
+                ).fetchone()[0]
+                if outliers:
+                    errors.append(f"anime contains {outliers} phantom outlier mal_id rows (> p99 {p99_mal} + 25000)")
+        bad_pics = conn.execute(
+            "SELECT COUNT(*) FROM anime WHERE mal_picture IS NOT NULL "
+            "AND (LOWER(mal_picture) LIKE '%no_pic%' OR LOWER(mal_picture) LIKE 'pics/%' OR LOWER(mal_picture) LIKE 'primary/%')"
+        ).fetchone()[0]
+        if bad_pics:
+            errors.append(f"anime contains {bad_pics} placeholder/invalid mal_picture rows")
 
         # Baseline monotone coverage comparison (ignoring empty phantom seed shells > 64000)
         if baseline_path and os.path.isfile(baseline_path):
@@ -419,6 +447,11 @@ def validate_metadata_database(meta_db_path, min_rows=30000):
             errors.append(f"metadata DB has {bad_dates} rows with end_date < start_date")
         if ext_cnt != cnt:
             errors.append(f"metadata DB external_ids count {ext_cnt} != anime_metadata {cnt}")
+        html_syn = conn.execute(
+            "SELECT COUNT(*) FROM anime_metadata WHERE synopsis LIKE '%<br%' OR synopsis LIKE '%<i>%' OR synopsis LIKE '%</i>%'"
+        ).fetchone()[0]
+        if html_syn > 0:
+            errors.append(f"metadata DB contains {html_syn} synopses with raw HTML tags")
     finally:
         conn.close()
     return errors

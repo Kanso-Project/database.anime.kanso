@@ -108,6 +108,7 @@ jobs:
           fi
           python3 scripts/validate_mappings.py \
             --db dist/anime_mappings.db \
+            --metadata-db dist/anime_metadata.db \
             $BASE_FLAG \
             --xz dist/anime_mappings.db.xz \
             --manifest dist/manifest.json \
