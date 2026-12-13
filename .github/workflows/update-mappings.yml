@@ -5,14 +5,23 @@ on:
     - cron: '0 6 * * *'
   workflow_dispatch:
     inputs:
-      api_budget_seconds:
-        description: 'Max live API hydration seconds (0 skips live APIs)'
+      full_seed:
+        description: 'Run expanded full-seed budgets (Kitsu, Trakt IDs & slugs, Simkl, MAL, AniList)'
+        type: boolean
         required: false
-        default: '240'
-      max_api_items:
-        description: 'Max delta shows to hydrate per run'
+        default: false
+      trakt_budget_seconds:
+        description: 'Override Trakt live budget seconds (optional)'
         required: false
-        default: '600'
+        default: ''
+      simkl_budget_seconds:
+        description: 'Override Simkl live budget seconds (optional)'
+        required: false
+        default: ''
+      max_mal_items:
+        description: 'Override max MAL/Jikan catalog items (optional)'
+        required: false
+        default: ''
   push:
     branches:
       - main
@@ -82,17 +91,52 @@ jobs:
       - name: Harvest Active Per-Service Databases & Correlate anime_mappings.db
         env:
           TRAKT_CLIENT_ID: ${{ secrets.TRAKT_CLIENT_ID }}
+          FULL_SEED: ${{ inputs.full_seed }}
+          IN_TRAKT_BUDGET: ${{ inputs.trakt_budget_seconds }}
+          IN_SIMKL_BUDGET: ${{ inputs.simkl_budget_seconds }}
+          IN_MAX_MAL: ${{ inputs.max_mal_items }}
         run: |
           SEED_FLAG="--seed .seed/anime_mappings.db"
           if [ ! -f .seed/anime_mappings.db ]; then
             SEED_FLAG=""
           fi
+          if [ "${FULL_SEED}" = "true" ]; then
+            KITSU_BATCHES=800
+            ANILIST_BATCHES=100
+            ANIZIP_ITEMS=6000
+            TRAKT_ITEMS=3000
+            TRAKT_SLUGS=7000
+            TRAKT_BUDGET="${IN_TRAKT_BUDGET:-3300}"
+            SIMKL_ITEMS=2500
+            SIMKL_BUDGET="${IN_SIMKL_BUDGET:-900}"
+            MAL_ITEMS="${IN_MAX_MAL:-5000}"
+            MAL_BUDGET=1800
+          else
+            KITSU_BATCHES=180
+            ANILIST_BATCHES=15
+            ANIZIP_ITEMS=6000
+            TRAKT_ITEMS=300
+            TRAKT_SLUGS=500
+            TRAKT_BUDGET="${IN_TRAKT_BUDGET:-180}"
+            SIMKL_ITEMS=300
+            SIMKL_BUDGET="${IN_SIMKL_BUDGET:-120}"
+            MAL_ITEMS="${IN_MAX_MAL:-1200}"
+            MAL_BUDGET=600
+          fi
           python3 scripts/harvest_services.py \
             --data-dir data \
             --cache-dir .cache \
             $SEED_FLAG \
-            --max-anilist-batches 15 \
-            --max-anizip-items 6000
+            --max-kitsu-batches "${KITSU_BATCHES}" \
+            --max-anilist-batches "${ANILIST_BATCHES}" \
+            --max-anizip-items "${ANIZIP_ITEMS}" \
+            --max-trakt-items "${TRAKT_ITEMS}" \
+            --max-trakt-slugs "${TRAKT_SLUGS}" \
+            --trakt-budget-seconds "${TRAKT_BUDGET}" \
+            --max-simkl-items "${SIMKL_ITEMS}" \
+            --simkl-budget-seconds "${SIMKL_BUDGET}" \
+            --max-mal-items "${MAL_ITEMS}" \
+            --mal-budget-seconds "${MAL_BUDGET}"
           python3 scripts/correlate_mappings.py \
             --data-dir data \
             $SEED_FLAG \

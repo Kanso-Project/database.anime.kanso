@@ -924,6 +924,75 @@ class TestMappingsPipeline(unittest.TestCase):
             self.assertEqual(dub_5, "COMPLETE")
             md.close()
 
+    def test_trakt_tvdb_slug_backfill_and_simkl_cross_entry_guard(self):
+        """Trakt TVDB lookup + unique-trakt_id slug backfill + Simkl cross-MAL guard must all work cleanly."""
+        import harvest_services
+
+        with tempfile.TemporaryDirectory() as td:
+            data_dir = os.path.join(td, "data")
+            cache_dir = os.path.join(td, "cache")
+            os.makedirs(data_dir)
+            os.makedirs(cache_dir)
+
+            seed_db = os.path.join(td, "seed.db")
+            sc = sqlite3.connect(seed_db)
+            sc.execute(
+                "CREATE TABLE anime (mal_id INTEGER PRIMARY KEY, mal_title TEXT, anime_media_type TEXT, "
+                "global_media_type TEXT, status TEXT, score REAL, year INTEGER, thetvdb_id INTEGER, "
+                "themoviedb_id INTEGER, imdb_id TEXT, trakt_id INTEGER, trakt_slug TEXT, simkl_id INTEGER)"
+            )
+            # 101: TV show with ONLY thetvdb_id (needs /search/tvdb lookup)
+            sc.execute("INSERT INTO anime VALUES (101, 'TVDB Only Show', 'TV', 'show', 'FINISHED', 8.5, 2024, 464419, NULL, NULL, NULL, NULL, NULL)")
+            # 102 & 103: share trakt_id=163705 without trakt_slug (should backfill BOTH in 1 HTTP call!)
+            sc.execute("INSERT INTO anime VALUES (102, 'Shared Trakt S1', 'TV', 'show', 'FINISHED', 8.6, 2022, 384541, 105248, 'tt12590266', 163705, NULL, 9991)")
+            sc.execute("INSERT INTO anime VALUES (103, 'Shared Trakt S2', 'TV', 'show', 'UPCOMING', 8.2, 2026, 384541, 105248, 'tt12590266', 163705, NULL, 9992)")
+            # 104: Movie whose Simkl entry returns a different mal_id (should keep simkl_id, NOT bleed foreign imdb/tmdb)
+            sc.execute("INSERT INTO anime VALUES (104, 'Sequel Movie III', 'MOVIE', 'movie', 'FINISHED', 8.7, 2020, NULL, NULL, NULL, NULL, NULL, NULL)")
+            sc.commit()
+            sc.close()
+
+            def _fake_http_get(url, headers=None, timeout=12, retries=1):
+                if "/search/tvdb/464419" in url:
+                    return json.dumps([{"show": {"ids": {"trakt": 207850, "slug": "lord-of-the-mysteries", "tvdb": 464419, "tmdb": 232230, "imdb": "tt28618556"}}}]).encode(), 200, {}
+                if "/shows/163705" in url:
+                    return json.dumps({"ids": {"trakt": 163705, "slug": "cyberpunk-edgerunners", "tvdb": 384541, "tmdb": 105248, "imdb": "tt12590266"}}).encode(), 200, {}
+                return b"[]", 200, {}
+
+            def _fake_simkl(mid):
+                if mid == 104:
+                    return {"title": "Movie I", "ids": {"simkl": 52810, "mal": "25537", "imdb": "tt9999999", "tmdb": "111111"}}
+                return {}
+
+            with unittest.mock.patch.object(build_mappings, "TRAKT_CLIENT_ID", "test-trakt-key"), \
+                 unittest.mock.patch.object(build_mappings, "SIMKL_CLIENT_ID", "test-simkl-key"), \
+                 unittest.mock.patch.object(build_mappings, "_http_get_bytes", side_effect=_fake_http_get), \
+                 unittest.mock.patch.object(build_mappings, "_fetch_simkl_record", side_effect=_fake_simkl), \
+                 unittest.mock.patch("time.sleep", return_value=None):
+                harvest_services.harvest_trakt_anizip_simkl_filler(
+                    data_dir,
+                    cache_dir,
+                    seed_db,
+                    max_anizip_items=0,
+                    fetch_live_filler=False,
+                    max_trakt_items=50,
+                    max_trakt_slugs=50,
+                    max_simkl_items=50,
+                    trakt_budget_seconds=60,
+                    simkl_budget_seconds=60,
+                )
+
+            tc = sqlite3.connect(os.path.join(data_dir, "anime_metadata_trakt_ids.db"))
+            trows = {r[0]: r for r in tc.execute("SELECT mal_id, trakt_id, trakt_slug, themoviedb_id, imdb_id FROM trakt_mappings").fetchall()}
+            tc.close()
+            self.assertEqual(trows[101][1:5], (207850, "lord-of-the-mysteries", 232230, "tt28618556"))
+            self.assertEqual(trows[102][1:3], (163705, "cyberpunk-edgerunners"))
+            self.assertEqual(trows[103][1:3], (163705, "cyberpunk-edgerunners"))
+
+            skc = sqlite3.connect(os.path.join(data_dir, "anime_metadata_simkl_catalog.db"))
+            sk104 = skc.execute("SELECT simkl_id, imdb_id, themoviedb_id FROM simkl_entries WHERE mal_id=104").fetchone()
+            skc.close()
+            self.assertEqual(sk104, (52810, None, None))
+
 
 if __name__ == "__main__":
     unittest.main()

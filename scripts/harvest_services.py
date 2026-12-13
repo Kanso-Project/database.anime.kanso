@@ -1355,6 +1355,9 @@ def harvest_trakt_anizip_simkl_filler(
     fetch_live_filler=True,
     max_trakt_items=300,
     max_simkl_items=300,
+    max_trakt_slugs=500,
+    trakt_budget_seconds=120,
+    simkl_budget_seconds=90,
 ):
     """Harvest Trakt, AniZip, Simkl, and AnimeFillerList into their dedicated per-service databases."""
     import concurrent.futures
@@ -1362,7 +1365,7 @@ def harvest_trakt_anizip_simkl_filler(
     seed_rows = bm.load_seed_database(seed_db_path) if (seed_db_path and os.path.isfile(seed_db_path)) else {}
     cache = bm.ApiCache(cache_dir)
 
-    # Backfill trakt_slug from wikidata + kitsu
+    # Backfill trakt_slug from wikidata + kitsu + cached simkl payloads (0 HTTP calls)
     slug_by_mal = {}
     for svc_db, sql_q in (
         ("anime_metadata_wikidata_ids.db", "SELECT mal_id, trakt_slug FROM wikidata_entries WHERE mal_id IS NOT NULL AND trakt_slug IS NOT NULL"),
@@ -1378,6 +1381,24 @@ def harvest_trakt_anizip_simkl_filler(
                 sc.close()
             except Exception:
                 pass
+    for p in glob.glob(os.path.join(cache_dir, "simkl__*.json")):
+        try:
+            mid = bm.parse_pos_int(os.path.basename(p).split("__")[1].split(".")[0])
+            if not mid or mid in slug_by_mal:
+                continue
+            with open(p, "r", encoding="utf-8") as f:
+                d = (json.load(f) or {}).get("data")
+            if not isinstance(d, dict):
+                continue
+            ids = d.get("ids") if isinstance(d.get("ids"), dict) else {}
+            item_mal = bm.parse_pos_int(ids.get("mal"))
+            if item_mal is not None and item_mal != mid:
+                continue
+            tslug = bm.clean_trakt_slug(ids.get("traktslug"))
+            if tslug:
+                slug_by_mal[mid] = tslug
+        except Exception:
+            pass
 
     # 1. Trakt IDs DB
     trakt_db = os.path.join(data_dir, "anime_metadata_trakt_ids.db")
@@ -1435,36 +1456,186 @@ def harvest_trakt_anizip_simkl_filler(
                 )
         except Exception:
             pass
-    if max_trakt_items > 0 and bm.TRAKT_CLIENT_ID:
-        cand_recs = {}
-        for mid, r in sorted(seed_rows.items(), key=lambda kv: (0 if kv[0] >= 55000 else 1, -kv[0])):
-            if mid in trakt_map:
-                continue
-            if not (r.get("imdb_id") or r.get("thetvdb_id") or r.get("themoviedb_id") or r.get("mal_title")):
-                continue
-            cand_recs[mid] = dict(r)
-            if len(cand_recs) >= max_trakt_items * 2:
-                break
-        if cand_recs:
-            print(f"[Trakt] Live-harvesting up to {max_trakt_items:,} missing Trakt mappings...", flush=True)
-            bm.hydrate_trakt_ids(cand_recs, cache, max_items=max_trakt_items, deadline=time.time() + 120.0)
+    trakt_deadline = time.time() + float(max(30, trakt_budget_seconds))
+    trakt_id_deadline = min(trakt_deadline, time.time() + float(max(90, min(900, trakt_budget_seconds // 3))))
+    if max_trakt_items > 0 and bm.TRAKT_CLIENT_ID and seed_rows:
+        cand_recs = {mid: dict(r) for mid, r in seed_rows.items()}
+        for mid, row in trakt_map.items():
+            if mid in cand_recs and not cand_recs[mid].get("trakt_id"):
+                cand_recs[mid]["trakt_id"] = row[1]
+            if mid in cand_recs and row[2] and not cand_recs[mid].get("trakt_slug"):
+                cand_recs[mid]["trakt_slug"] = row[2]
+        missing_trakt_count = sum(1 for r in cand_recs.values() if not r.get("trakt_id"))
+        if missing_trakt_count:
+            print(
+                f"[Trakt] Live-harvesting up to {max_trakt_items:,} missing Trakt IDs "
+                f"(id_budget={int(trakt_id_deadline - time.time())}s, total_budget={int(trakt_budget_seconds)}s)...",
+                flush=True,
+            )
+            bm.hydrate_trakt_ids(
+                cand_recs,
+                cache,
+                max_items=max_trakt_items,
+                deadline=trakt_id_deadline,
+                delay_seconds=0.31,
+                progress_every=200,
+            )
             for mid, rec in cand_recs.items():
                 tid = bm.parse_pos_int(rec.get("trakt_id"))
                 if tid:
+                    prev = trakt_map.get(mid)
                     trakt_map[mid] = (
                         mid,
                         tid,
-                        rec.get("trakt_slug") or slug_by_mal.get(mid),
-                        rec.get("global_media_type"),
-                        bm.parse_pos_int(rec.get("thetvdb_id")),
-                        bm.parse_pos_int(rec.get("themoviedb_id")),
-                        bm.clean_imdb_id(rec.get("imdb_id")),
-                        "trakt_api",
+                        rec.get("trakt_slug") or (prev[2] if prev else None) or slug_by_mal.get(mid),
+                        rec.get("global_media_type") or (prev[3] if prev else None),
+                        bm.parse_pos_int(rec.get("thetvdb_id")) or (prev[4] if prev else None),
+                        bm.parse_pos_int(rec.get("themoviedb_id")) or (prev[5] if prev else None),
+                        bm.clean_imdb_id(rec.get("imdb_id")) or (prev[6] if prev else None),
+                        prev[7] if (prev and prev[1] == tid and prev[2]) else "trakt_api",
                     )
+
+    # Apply cached trakt_slug lookups (0 HTTP calls) and propagate slugs across siblings sharing trakt_id
+    trakt_slug_cache = {}
+    for p in glob.glob(os.path.join(cache_dir, "trakt_slug__*.json")):
+        try:
+            tid_k = bm.parse_pos_int(os.path.basename(p).split("__")[1].split(".")[0])
+            if not tid_k:
+                continue
+            with open(p, "r", encoding="utf-8") as f:
+                d = (json.load(f) or {}).get("data")
+            if isinstance(d, dict) and d.get("trakt_slug"):
+                trakt_slug_cache[tid_k] = d
+        except Exception:
+            pass
 
     for mid, row in list(trakt_map.items()):
         if not row[2] and mid in slug_by_mal:
             trakt_map[mid] = (row[0], row[1], slug_by_mal[mid], row[3], row[4], row[5], row[6], row[7])
+        elif row[1] in trakt_slug_cache:
+            cd = trakt_slug_cache[row[1]]
+            trakt_map[mid] = (
+                row[0],
+                row[1],
+                row[2] or cd.get("trakt_slug"),
+                row[3],
+                row[4] or bm.parse_pos_int(cd.get("thetvdb_id")),
+                row[5] or bm.parse_pos_int(cd.get("themoviedb_id")),
+                row[6] or bm.clean_imdb_id(cd.get("imdb_id")),
+                "trakt_api" if not row[2] else row[7],
+            )
+
+    slug_by_tid = {}
+    for row in trakt_map.values():
+        if row[1] and row[2] and row[1] not in slug_by_tid:
+            slug_by_tid[row[1]] = row[2]
+    for mid, row in list(trakt_map.items()):
+        if not row[2] and row[1] in slug_by_tid:
+            trakt_map[mid] = (row[0], row[1], slug_by_tid[row[1]], row[3], row[4], row[5], row[6], row[7])
+
+    # Backfill remaining unique trakt_id rows missing trakt_slug via GET /shows/{id} or /movies/{id}
+    if max_trakt_slugs > 0 and bm.TRAKT_CLIENT_ID and time.time() < trakt_deadline:
+        by_tid_missing = {}
+        for mid, row in trakt_map.items():
+            tid = row[1]
+            if not tid or row[2]:
+                continue
+            if cache.get("trakt_slug", tid, max_age_seconds=90 * 86400) == {}:
+                continue
+            sr = seed_rows.get(mid) or {}
+            sc = float(sr.get("score") or 0.0)
+            yr = int(sr.get("year") or 0)
+            is_movie_hint = (
+                str(row[3] or sr.get("global_media_type") or "").lower() == "movie"
+                or str(sr.get("anime_media_type") or "").upper() == "MOVIE"
+            )
+            prev_info = by_tid_missing.get(tid)
+            if prev_info is None or (sc, yr) > (prev_info[0], prev_info[1]):
+                by_tid_missing[tid] = (sc, yr, is_movie_hint, [mid] if prev_info is None else prev_info[3] + [mid])
+            else:
+                prev_info[3].append(mid)
+
+        ordered_tids = sorted(by_tid_missing.items(), key=lambda kv: (-kv[1][0], -kv[1][1], kv[0]))[:max_trakt_slugs]
+        if ordered_tids:
+            print(
+                f"[Trakt Slugs] Backfilling up to {len(ordered_tids):,} unique trakt_ids missing trakt_slug...",
+                flush=True,
+            )
+            tk_hdrs = {
+                "Content-Type": "application/json",
+                "trakt-api-version": "2",
+                "trakt-api-key": bm.TRAKT_CLIENT_ID,
+            }
+            slug_hits = 0
+            slug_reqs = 0
+            rl_hits = 0
+            for idx_tid, (tid, (_sc, _yr, is_mov, mids)) in enumerate(ordered_tids, start=1):
+                if time.time() >= trakt_deadline or rl_hits >= 5:
+                    break
+                endpoints = ("movies", "shows") if is_mov else ("shows", "movies")
+                resolved_obj = None
+                last_st = 0
+                for ep in endpoints:
+                    if time.time() >= trakt_deadline:
+                        break
+                    slug_reqs += 1
+                    raw, st, rh = bm._http_get_bytes(f"https://api.trakt.tv/{ep}/{tid}", headers=tk_hdrs, timeout=12, retries=1)
+                    if st == 429:
+                        rl_hits += 1
+                        if rl_hits >= 5:
+                            last_st = 429
+                            break
+                        try:
+                            wait_s = min(65.0, max(2.0, float((rh or {}).get("Retry-After") or 10.0)))
+                        except (TypeError, ValueError):
+                            wait_s = 10.0
+                        time.sleep(wait_s)
+                        raw, st, _ = bm._http_get_bytes(f"https://api.trakt.tv/{ep}/{tid}", headers=tk_hdrs, timeout=12, retries=0)
+                    last_st = st
+                    if st == 429:
+                        break
+                    if st == 200 and raw:
+                        try:
+                            payload = json.loads(raw.decode("utf-8"))
+                            ids_o = (payload.get("ids") or {}) if isinstance(payload, dict) else {}
+                            sl = bm.clean_trakt_slug(ids_o.get("slug"))
+                            if sl:
+                                resolved_obj = {
+                                    "trakt_id": tid,
+                                    "trakt_slug": sl,
+                                    "thetvdb_id": bm.parse_pos_int(ids_o.get("tvdb")),
+                                    "themoviedb_id": bm.parse_pos_int(ids_o.get("tmdb")),
+                                    "imdb_id": bm.clean_imdb_id(ids_o.get("imdb")),
+                                }
+                                break
+                        except Exception:
+                            pass
+                    if st != 404:
+                        break
+                    time.sleep(0.31)
+                if last_st == 429:
+                    break
+                if resolved_obj:
+                    cache.set("trakt_slug", tid, resolved_obj)
+                    slug_hits += 1
+                    for m_id in mids:
+                        row = trakt_map[m_id]
+                        trakt_map[m_id] = (
+                            row[0],
+                            row[1],
+                            resolved_obj["trakt_slug"],
+                            row[3],
+                            row[4] or resolved_obj.get("thetvdb_id"),
+                            row[5] or resolved_obj.get("themoviedb_id"),
+                            row[6] or resolved_obj.get("imdb_id"),
+                            "trakt_api",
+                        )
+                elif last_st in (200, 404, 400):
+                    cache.set("trakt_slug", tid, {})
+                if idx_tid % 250 == 0:
+                    print(f"  [Trakt Slugs {idx_tid}/{len(ordered_tids)}] hits=+{slug_hits:,} reqs={slug_reqs:,}", flush=True)
+                time.sleep(0.31)
+            print(f"[Trakt Slugs] Backfilled +{slug_hits:,} unique slugs ({slug_reqs:,} requests)", flush=True)
 
     conn = _init_service_db(trakt_db, "Trakt API & Verified Mappings", "https://api.trakt.tv")
     conn.execute(
@@ -1584,41 +1755,53 @@ def harvest_trakt_anizip_simkl_filler(
             sid = bm.parse_pos_int(ids.get("simkl") or ids.get("simkl_id") or d.get("simkl_id"))
             if not sid:
                 continue
+            item_mal = bm.parse_pos_int(ids.get("mal"))
+            exact_mal = (item_mal is None or item_mal == mid)
             st_list = [str(s.get("name")).strip() for s in (d.get("studios") or []) if isinstance(s, dict) and s.get("name")]
             simkl_map[mid] = (
                 mid,
                 sid,
-                bm.parse_pos_int(ids.get("anidb")),
-                bm.parse_pos_int(ids.get("tvdb")),
-                bm.parse_pos_int(ids.get("tmdb")),
-                bm.clean_imdb_id(ids.get("imdb")),
-                (d.get("title") or "").strip() or None,
-                (d.get("en_title") or "").strip() or None,
-                bm.parse_pos_int(d.get("year")),
-                normalize_media_type(d.get("anime_type") or d.get("type")),
-                bm.parse_pos_int(d.get("total_episodes")),
-                str(d.get("status") or "").upper() or None,
-                _extract_genres(d.get("genres")),
-                ",".join(dict.fromkeys(st_list)) if st_list else None,
+                bm.parse_pos_int(ids.get("anidb")) if exact_mal else None,
+                bm.parse_pos_int(ids.get("tvdb")) if exact_mal else None,
+                bm.parse_pos_int(ids.get("tmdb")) if exact_mal else None,
+                bm.clean_imdb_id(ids.get("imdb")) if exact_mal else None,
+                (d.get("title") or "").strip() or None if exact_mal else None,
+                (d.get("en_title") or "").strip() or None if exact_mal else None,
+                bm.parse_pos_int(d.get("year")) if exact_mal else None,
+                normalize_media_type(d.get("anime_type") or d.get("type")) if exact_mal else None,
+                bm.parse_pos_int(d.get("total_episodes")) if exact_mal else None,
+                str(d.get("status") or "").upper() or None if exact_mal else None,
+                _extract_genres(d.get("genres")) if exact_mal else None,
+                ",".join(dict.fromkeys(st_list)) if (st_list and exact_mal) else None,
                 "simkl_api",
             )
         except Exception:
             pass
     if max_simkl_items > 0 and bm.SIMKL_CLIENT_ID:
+        def _simkl_priority(mid_val):
+            r = seed_rows.get(mid_val) or {}
+            mt = str(r.get("anime_media_type") or "").upper()
+            st = str(r.get("status") or "").upper()
+            mt_rank = {"TV": 0, "MOVIE": 1, "ONA": 2, "OVA": 3, "SPECIAL": 4}.get(mt, 5)
+            st_rank = 0 if st in ("ONGOING", "FINISHED") else (1 if st == "UPCOMING" else 2)
+            sc = float(r.get("score") or 0.0)
+            yr = int(r.get("year") or 0)
+            return (0 if mt_rank <= 3 and st_rank == 0 else 1, mt_rank, st_rank, -sc, -yr, -mid_val)
+
         simkl_cands = [
-            mid for mid in sorted(seed_rows.keys(), key=lambda m: (0 if m >= 55000 else 1, -m))
+            mid for mid in sorted(seed_rows.keys(), key=_simkl_priority)
             if mid not in simkl_map
             and cache.get("simkl", mid, max_age_seconds=30 * 86400) != {}
         ][:max_simkl_items]
         if simkl_cands:
-            print(f"[Simkl] Live-harvesting {len(simkl_cands):,} missing Simkl mappings...", flush=True)
-            sk_deadline = time.time() + 90.0
+            print(f"[Simkl] Live-harvesting {len(simkl_cands):,} missing Simkl mappings (budget={int(simkl_budget_seconds)}s)...", flush=True)
+            sk_deadline = time.time() + float(max(30, simkl_budget_seconds))
             sk_fetched = 0
-            for mid in simkl_cands:
+            for idx_sk, mid in enumerate(simkl_cands, start=1):
                 if time.time() >= sk_deadline:
                     break
                 sk = bm._fetch_simkl_record(mid)
-                if sk is None:
+                if not sk:
                     cache.set("simkl", mid, {})
                     continue
                 cache.set("simkl", mid, sk)
@@ -1626,25 +1809,29 @@ def harvest_trakt_anizip_simkl_filler(
                 sid = bm.parse_pos_int(ids.get("simkl") or ids.get("simkl_id") or sk.get("simkl_id"))
                 if not sid:
                     continue
+                item_mal = bm.parse_pos_int(ids.get("mal"))
+                exact_mal = (item_mal is None or item_mal == mid)
                 st_list = [str(s.get("name")).strip() for s in (sk.get("studios") or []) if isinstance(s, dict) and s.get("name")]
                 simkl_map[mid] = (
                     mid,
                     sid,
-                    bm.parse_pos_int(ids.get("anidb")),
-                    bm.parse_pos_int(ids.get("tvdb")),
-                    bm.parse_pos_int(ids.get("tmdb")),
-                    bm.clean_imdb_id(ids.get("imdb")),
-                    (sk.get("title") or "").strip() or None,
-                    (sk.get("en_title") or "").strip() or None,
-                    bm.parse_pos_int(sk.get("year")),
-                    normalize_media_type(sk.get("anime_type") or sk.get("type")),
-                    bm.parse_pos_int(sk.get("total_episodes")),
-                    str(sk.get("status") or "").upper() or None,
-                    _extract_genres(sk.get("genres")),
-                    ",".join(dict.fromkeys(st_list)) if st_list else None,
+                    bm.parse_pos_int(ids.get("anidb")) if exact_mal else None,
+                    bm.parse_pos_int(ids.get("tvdb")) if exact_mal else None,
+                    bm.parse_pos_int(ids.get("tmdb")) if exact_mal else None,
+                    bm.clean_imdb_id(ids.get("imdb")) if exact_mal else None,
+                    (sk.get("title") or "").strip() or None if exact_mal else None,
+                    (sk.get("en_title") or "").strip() or None if exact_mal else None,
+                    bm.parse_pos_int(sk.get("year")) if exact_mal else None,
+                    normalize_media_type(sk.get("anime_type") or sk.get("type")) if exact_mal else None,
+                    bm.parse_pos_int(sk.get("total_episodes")) if exact_mal else None,
+                    str(sk.get("status") or "").upper() or None if exact_mal else None,
+                    _extract_genres(sk.get("genres")) if exact_mal else None,
+                    ",".join(dict.fromkeys(st_list)) if (st_list and exact_mal) else None,
                     "simkl_api",
                 )
                 sk_fetched += 1
+                if idx_sk % 200 == 0:
+                    print(f"  [Simkl {idx_sk}/{len(simkl_cands)}] hits=+{sk_fetched:,}", flush=True)
                 time.sleep(0.12)
             print(f"[Simkl] Live-harvested {sk_fetched:,} new records (total {len(simkl_map):,})", flush=True)
 
@@ -1866,7 +2053,7 @@ def _write_mal_catalog_db(db_path, mal_by_id):
     return len(rows)
 
 
-def harvest_mal_catalog(data_dir, cache_dir, seed_db_path, max_items=1200):
+def harvest_mal_catalog(data_dir, cache_dir, seed_db_path, max_items=1200, budget_seconds=900):
     """Harvest MAL-only anime entries missing from AniList/Kitsu into anime_metadata_mal_catalog.db."""
     db_path = os.path.join(data_dir, "anime_metadata_mal_catalog.db")
     mal_by_id = {}
@@ -1921,8 +2108,12 @@ def harvest_mal_catalog(data_dir, cache_dir, seed_db_path, max_items=1200):
     ][:max_items]
 
     if to_fetch:
-        print(f"[MAL Catalog] Fetching {len(to_fetch):,} MAL-only entries from Tenrai/Jikan...", flush=True)
+        print(f"[MAL Catalog] Fetching up to {len(to_fetch):,} MAL-only entries from Tenrai/Jikan (budget={int(budget_seconds)}s)...", flush=True)
+        mal_deadline = time.time() + float(max(60, budget_seconds))
         for idx, mid in enumerate(to_fetch, start=1):
+            if time.time() >= mal_deadline:
+                print(f"  [MAL Catalog] Budget reached at {idx - 1}/{len(to_fetch)} (collected={len(mal_by_id):,})", flush=True)
+                break
             d = _fetch_jikan_anime(mid)
             if d is not None:
                 cache.set("jikan", mid, d)
@@ -1931,7 +2122,7 @@ def harvest_mal_catalog(data_dir, cache_dir, seed_db_path, max_items=1200):
             if idx % 100 == 0:
                 print(f"  [MAL Catalog {idx}/{len(to_fetch)}] collected={len(mal_by_id):,}", flush=True)
                 _write_mal_catalog_db(db_path, mal_by_id)
-            time.sleep(0.12)
+            time.sleep(0.08)
 
     return _write_mal_catalog_db(db_path, mal_by_id)
 
@@ -2207,9 +2398,13 @@ def main():
     parser.add_argument("--max-anilist-batches", type=int, default=200, help="Max 250-ID AniList GraphQL batches per run")
     parser.add_argument("--max-kitsu-batches", type=int, default=180, help="Max 20-ID Kitsu Edge API batches per run")
     parser.add_argument("--max-anizip-items", type=int, default=600, help="Max live AniZip lookups per run")
-    parser.add_argument("--max-trakt-items", type=int, default=300, help="Max live Trakt delta lookups per run (requires TRAKT_CLIENT_ID)")
+    parser.add_argument("--max-trakt-items", type=int, default=300, help="Max live Trakt ID delta lookups per run (requires TRAKT_CLIENT_ID)")
+    parser.add_argument("--max-trakt-slugs", type=int, default=500, help="Max unique trakt_id slug backfills per run (requires TRAKT_CLIENT_ID)")
+    parser.add_argument("--trakt-budget-seconds", type=int, default=180, help="Max seconds spent on live Trakt ID + slug harvesting")
     parser.add_argument("--max-simkl-items", type=int, default=300, help="Max live Simkl delta lookups per run")
+    parser.add_argument("--simkl-budget-seconds", type=int, default=120, help="Max seconds spent on live Simkl harvesting")
     parser.add_argument("--max-mal-items", type=int, default=1200, help="Max live Jikan/MAL catalog lookups per run")
+    parser.add_argument("--mal-budget-seconds", type=int, default=600, help="Max seconds spent on live MAL/Jikan catalog harvesting")
     parser.add_argument("--skip-live-filler", action="store_true", help="Skip live AnimeFillerList /shows crawl")
     parser.add_argument("--only-anilist", action="store_true", help="Only run AniList catalog harvester")
     parser.add_argument("--only-kitsu", action="store_true", help="Only run Kitsu catalog harvester")
@@ -2220,7 +2415,7 @@ def main():
         harvest_kitsu_catalog(args.data_dir, args.cache_dir, args.seed, max_http_batches=args.max_kitsu_batches)
         return 0
     if args.only_mal:
-        harvest_mal_catalog(args.data_dir, args.cache_dir, args.seed, max_items=args.max_mal_items)
+        harvest_mal_catalog(args.data_dir, args.cache_dir, args.seed, max_items=args.max_mal_items, budget_seconds=args.mal_budget_seconds)
         return 0
     if not args.only_anilist:
         harvest_fribb(args.data_dir, args.cache_dir)
@@ -2240,8 +2435,11 @@ def main():
             fetch_live_filler=not args.skip_live_filler,
             max_trakt_items=args.max_trakt_items,
             max_simkl_items=args.max_simkl_items,
+            max_trakt_slugs=args.max_trakt_slugs,
+            trakt_budget_seconds=args.trakt_budget_seconds,
+            simkl_budget_seconds=args.simkl_budget_seconds,
         )
-        harvest_mal_catalog(args.data_dir, args.cache_dir, args.seed, max_items=args.max_mal_items)
+        harvest_mal_catalog(args.data_dir, args.cache_dir, args.seed, max_items=args.max_mal_items, budget_seconds=args.mal_budget_seconds)
     harvest_anilist_catalog(args.data_dir, args.cache_dir, args.seed, max_http_batches=args.max_anilist_batches)
     return 0
 

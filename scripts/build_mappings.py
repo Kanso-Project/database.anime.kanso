@@ -1555,6 +1555,9 @@ def _trakt_lookup_key(rec):
     tmdb = rec.get("themoviedb_id")
     if tmdb:
         return ("tmdb", tmdb, kind)
+    tvdb = rec.get("thetvdb_id")
+    if tvdb and kind != "movie":
+        return ("tvdb", tvdb, "show")
     return None
 
 
@@ -1840,7 +1843,7 @@ def hydrate_trakt_ids(
     for mid, r in records.items():
         if r.get("trakt_id"):
             continue
-        if r.get("imdb_id") or r.get("themoviedb_id"):
+        if r.get("imdb_id") or r.get("themoviedb_id") or (r.get("thetvdb_id") and _media_kind(r) != "movie"):
             id_candidates.append(mid)
         elif (
             str(r.get("anime_media_type") or "").upper() in ("TV", "ONA", "MOVIE")
@@ -1938,16 +1941,22 @@ def hydrate_trakt_ids(
             kind = _media_kind(rec)
             if mode == "id":
                 imdb = rec.get("imdb_id")
+                tmdb = rec.get("themoviedb_id")
+                tvdb = rec.get("thetvdb_id")
                 mtype_known = rec.get("anime_media_type") in ("TV", "ONA", "MOVIE") or rec.get("global_media_type") in ("show", "movie")
                 q_type = kind if mtype_known else "show,movie"
-                url = (
-                    f"https://api.trakt.tv/search/imdb/{urllib.parse.quote(imdb)}?type={q_type}"
-                    if imdb
-                    else f"https://api.trakt.tv/search/tmdb/{rec['themoviedb_id']}?type={kind}"
-                )
+                if imdb:
+                    url = f"https://api.trakt.tv/search/imdb/{urllib.parse.quote(imdb)}?type={q_type}"
+                elif tmdb:
+                    url = f"https://api.trakt.tv/search/tmdb/{tmdb}?type={kind}"
+                else:
+                    url = f"https://api.trakt.tv/search/tvdb/{tvdb}?type=show"
                 raw, status = _trakt_get_with_retry(url)
                 if status == 429:
                     break
+                c_tvdb = None
+                c_tmdb = None
+                c_imdb = None
                 if status == 200 and raw:
                     arr = json.loads(raw.decode("utf-8"))
                     if isinstance(arr, list) and arr:
@@ -1956,14 +1965,30 @@ def hydrate_trakt_ids(
                         ids_obj = obj.get("ids") or {}
                         tid = parse_pos_int(ids_obj.get("trakt")) or 0
                         c_slug = clean_trakt_slug(ids_obj.get("slug"))
+                        c_tvdb = parse_pos_int(ids_obj.get("tvdb"))
+                        c_tmdb = parse_pos_int(ids_obj.get("tmdb"))
+                        c_imdb = clean_imdb_id(ids_obj.get("imdb"))
                 if status in (200, 404, 400):
-                    cache.set("trakt", mid, {"trakt_id": tid, "trakt_slug": c_slug} if c_slug else tid)
+                    payload_obj = {
+                        "trakt_id": tid,
+                        "trakt_slug": c_slug,
+                        "thetvdb_id": c_tvdb,
+                        "themoviedb_id": c_tmdb,
+                        "imdb_id": c_imdb,
+                    } if tid else 0
+                    cache.set("trakt", mid, payload_obj)
                     if key:
                         lookup_memo[key] = (tid, c_slug)
                 if parse_pos_int(tid) and not rec["trakt_id"]:
                     rec["trakt_id"] = int(tid)
                     if c_slug and not rec["trakt_slug"]:
                         rec["trakt_slug"] = c_slug
+                    if kind != "movie" and c_tvdb and not rec.get("thetvdb_id"):
+                        rec["thetvdb_id"] = c_tvdb
+                    if c_tmdb and not rec.get("themoviedb_id"):
+                        rec["themoviedb_id"] = c_tmdb
+                    if c_imdb and not rec.get("imdb_id"):
+                        rec["imdb_id"] = c_imdb
                     resolved_http += 1
             else:
                 q_title = str(rec.get("mal_title") or "").strip()
