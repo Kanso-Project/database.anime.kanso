@@ -1570,7 +1570,7 @@ def harvest_trakt_anizip_simkl_filler(
             slug_reqs = 0
             rl_hits = 0
             for idx_tid, (tid, (_sc, _yr, is_mov, mids)) in enumerate(ordered_tids, start=1):
-                if time.time() >= trakt_deadline or rl_hits >= 5:
+                if time.time() >= trakt_deadline or rl_hits >= 25:
                     break
                 endpoints = ("movies", "shows") if is_mov else ("shows", "movies")
                 resolved_obj = None
@@ -1582,17 +1582,18 @@ def harvest_trakt_anizip_simkl_filler(
                     raw, st, rh = bm._http_get_bytes(f"https://api.trakt.tv/{ep}/{tid}", headers=tk_hdrs, timeout=12, retries=1)
                     if st == 429:
                         rl_hits += 1
-                        if rl_hits >= 5:
+                        if rl_hits >= 25:
                             last_st = 429
                             break
                         try:
-                            wait_s = min(65.0, max(2.0, float((rh or {}).get("Retry-After") or 10.0)))
+                            wait_s = min(90.0, max(5.0, float((rh or {}).get("Retry-After") or 15.0)))
                         except (TypeError, ValueError):
-                            wait_s = 10.0
+                            wait_s = 15.0
                         time.sleep(wait_s)
                         raw, st, _ = bm._http_get_bytes(f"https://api.trakt.tv/{ep}/{tid}", headers=tk_hdrs, timeout=12, retries=0)
                     last_st = st
                     if st == 429:
+                        time.sleep(15.0)
                         break
                     if st == 200 and raw:
                         try:
@@ -1612,9 +1613,9 @@ def harvest_trakt_anizip_simkl_filler(
                             pass
                     if st != 404:
                         break
-                    time.sleep(0.31)
+                    time.sleep(0.36)
                 if last_st == 429:
-                    break
+                    continue
                 if resolved_obj:
                     cache.set("trakt_slug", tid, resolved_obj)
                     slug_hits += 1
@@ -1634,7 +1635,7 @@ def harvest_trakt_anizip_simkl_filler(
                     cache.set("trakt_slug", tid, {})
                 if idx_tid % 250 == 0:
                     print(f"  [Trakt Slugs {idx_tid}/{len(ordered_tids)}] hits=+{slug_hits:,} reqs={slug_reqs:,}", flush=True)
-                time.sleep(0.31)
+                time.sleep(0.36)
             print(f"[Trakt Slugs] Backfilled +{slug_hits:,} unique slugs ({slug_reqs:,} requests)", flush=True)
 
     conn = _init_service_db(trakt_db, "Trakt API & Verified Mappings", "https://api.trakt.tv")

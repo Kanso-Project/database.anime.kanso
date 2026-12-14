@@ -14,6 +14,10 @@ on:
         description: 'Override Trakt live budget seconds (optional)'
         required: false
         default: ''
+      max_trakt_items:
+        description: 'Override max Trakt ID lookups (optional, e.g. 0 to focus on slugs)'
+        required: false
+        default: ''
       simkl_budget_seconds:
         description: 'Override Simkl live budget seconds (optional)'
         required: false
@@ -93,6 +97,7 @@ jobs:
           TRAKT_CLIENT_ID: ${{ secrets.TRAKT_CLIENT_ID }}
           FULL_SEED: ${{ inputs.full_seed }}
           IN_TRAKT_BUDGET: ${{ inputs.trakt_budget_seconds }}
+          IN_MAX_TRAKT: ${{ inputs.max_trakt_items }}
           IN_SIMKL_BUDGET: ${{ inputs.simkl_budget_seconds }}
           IN_MAX_MAL: ${{ inputs.max_mal_items }}
         run: |
@@ -104,7 +109,7 @@ jobs:
             KITSU_BATCHES=800
             ANILIST_BATCHES=100
             ANIZIP_ITEMS=6000
-            TRAKT_ITEMS=3000
+            TRAKT_ITEMS="${IN_MAX_TRAKT:-3000}"
             TRAKT_SLUGS=7000
             TRAKT_BUDGET="${IN_TRAKT_BUDGET:-3300}"
             SIMKL_ITEMS=2500
@@ -115,7 +120,7 @@ jobs:
             KITSU_BATCHES=180
             ANILIST_BATCHES=15
             ANIZIP_ITEMS=6000
-            TRAKT_ITEMS=300
+            TRAKT_ITEMS="${IN_MAX_TRAKT:-300}"
             TRAKT_SLUGS=500
             TRAKT_BUDGET="${IN_TRAKT_BUDGET:-180}"
             SIMKL_ITEMS=300
