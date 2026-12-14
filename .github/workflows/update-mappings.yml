@@ -26,11 +26,6 @@ on:
         description: 'Override max MAL/Jikan catalog items (optional)'
         required: false
         default: ''
-      commit_data:
-        description: 'Force committing changed data/*.db source databases back to main'
-        type: boolean
-        required: false
-        default: false
   push:
     branches:
       - main
@@ -260,18 +255,10 @@ jobs:
             echo "Skipping weekly cache-snapshot mirror (day=${DAY_OF_WEEK}, full_seed=${FULL_SEED})."
           fi
 
-      - name: Commit Changed Source Databases to main (Weekly / Full Seed / Manual)
+      - name: Commit Changed Source Databases to main
         if: success()
-        env:
-          FULL_SEED: ${{ inputs.full_seed }}
-          COMMIT_DATA: ${{ inputs.commit_data }}
         run: |
           set -euo pipefail
-          DAY_OF_WEEK="$(date -u +%u)"
-          if [ "${DAY_OF_WEEK}" != "7" ] && [ "${FULL_SEED}" != "true" ] && [ "${COMMIT_DATA}" != "true" ]; then
-            echo "Skipping weekly data/*.db commit (day=${DAY_OF_WEEK}, full_seed=${FULL_SEED}, commit_data=${COMMIT_DATA})."
-            exit 0
-          fi
           OVERSIZED=0
           for f in data/anime_metadata_*.db; do
             [ -f "$f" ] || continue

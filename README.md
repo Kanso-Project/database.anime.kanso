@@ -74,16 +74,16 @@ Full per-build numbers are published with every release in `manifest.json` and `
 
 `database.anime.kanso` is built around a **three-tier data architecture** designed for maximum data integrity, source provenance, and runtime query performance on low-RAM streaming devices (such as Android TV / Kodi):
 
-1. **Strictly Active, Vetted Data Sources Only**:
-   - Every upstream data source is vetted for active maintenance. Archived or dead upstream repositories are excluded from the pipeline so stale mappings and frozen metadata never pollute the database.
+1. **Strictly Active, Maintained Data Sources Only**:
+   - Every upstream data source is actively maintained and queried directly or via live official feeds.
 2. **Tier 1 — Standalone Per-Service Databases Committed in `data/` (`data/anime_metadata_<service>_<data>.db`)**:
    - Before any merging occurs, [scripts/harvest_services.py](scripts/harvest_services.py) harvests **100% of each active service or aggregator** into its own standalone SQLite database in `data/` (`15` databases total), preserving raw service schemas, external IDs, localized titles, episode range descriptors, and harvest timestamps.
-   - All 15 `data/*.db` files are **committed directly in the repository** as a permanent offline baseline (rehydrated automatically if CI cache is ever wiped, and preserved fail-safe if an upstream feed is temporarily down). Atomic `.tmp` writes with deterministic `content_sha256` gating ensure unchanged DBs stay byte-identical; CI commits changed `data/*.db` files weekly (Sundays), on `full_seed=true`, or on `commit_data=true`, while daily runs maintain fast `~2.5 min` delta updates via SQLite `api_cache.db` (Actions Cache + durable `cache-snapshot` prerelease).
+   - All 15 `data/*.db` files are **committed directly in the repository** as a permanent cumulative offline baseline (rehydrated automatically if CI cache is ever wiped, and preserved fail-safe if an upstream feed is temporarily down). Atomic `.tmp` writes with deterministic `content_sha256` gating ensure unchanged DBs stay byte-identical, and CI commits changed `data/*.db` files back to `main` after every successful run alongside SQLite `api_cache.db` (Actions Cache + durable `cache-snapshot` prerelease).
 3. **Tier 2 — Authority-Weighted Cross-Service Correlation Engine (`scripts/correlate_mappings.py`)**:
    - [scripts/correlate_mappings.py](scripts/correlate_mappings.py) joins all 15 per-service databases across `mal_id`, `anilist_id`, `anidb_id`, and `kitsu_id`, resolves cross-source ID and metadata claims via authority-weighted consensus voting, couples season/offset claims strictly to the winning `thetvdb_id`, unifies split-cour and multi-season episode rules into canonical coordinates, and emits a machine-auditable [`correlation_report.json`](https://github.com/Kanso-Project/database.anime.kanso/releases/download/latest/correlation_report.json) to GitHub Releases.
 4. **Tier 3 — Separated Interconnect vs. Slim Metadata Outputs (`dist/` -> GitHub Releases)**:
-   - **`anime_mappings.db` (+ `.xz`, `~5.8 MB`)**: The lean service-interconnect and seasonal/episode routing database consumed directly by `plugin.video.kanso` for cross-platform ID lookups (`MAL` ↔ `AniList` ↔ `Kitsu` ↔ `AniDB` ↔ `Simkl` ↔ `TVDB` ↔ `TMDB` ↔ `IMDb` ↔ `Trakt` ↔ `MAL-Dubs` ↔ `Syobocal`/`Annict`/`LiveChart`/`AniSearch`/`Anime-Planet`/`ANN`/`AnimeCountdown`), curated `anime_aliases`, `tvdb_rules` episode translation, `filler_ranges`, `anime_fts`, and typed `franchise_links` (`PREQUEL`/`SEQUEL`) traversal.
-   - **`anime_metadata.db` (+ `.xz`, `~5.7 MB`, schema `v2.9`)**: The slim correlated metadata companion database (`anime_metadata`, `external_ids`, `build_meta`) supplying synopses, native titles, age ratings, dub status, banners, trailers, end dates, and extended external IDs without duplicating tables already served by `anime_mappings.db`.
+   - **`anime_mappings.db` (+ `.xz`)**: The lean service-interconnect and seasonal/episode routing database consumed directly by `service.kanso` / `plugin.video.kanso` for cross-platform ID lookups (`MAL` ↔ `AniList` ↔ `Kitsu` ↔ `AniDB` ↔ `Simkl` ↔ `TVDB` ↔ `TMDB` ↔ `IMDb` ↔ `Trakt` ↔ `MAL-Dubs` ↔ `Syobocal`/`Annict`/`LiveChart`/`AniSearch`/`Anime-Planet`/`ANN`/`AnimeCountdown`), curated `anime_aliases`, `tvdb_rules` episode translation, `filler_ranges`, `anime_fts`, and typed `franchise_links` (`PREQUEL`/`SEQUEL`) traversal.
+   - **`anime_metadata.db` (+ `.xz`, schema `v2.9`)**: The slim correlated metadata companion database (`anime_metadata`, `external_ids`, `build_meta`) supplying synopses, native titles, age ratings, dub status, banners, trailers, end dates, and extended external IDs without duplicating tables already served by `anime_mappings.db`.
 
 ---
 
@@ -161,7 +161,7 @@ flowchart TD
 ```mermaid
 flowchart LR
     subgraph Pass1["Pass 1: Primary Cross-ID Consensus"]
-        P1_UNI["Build MAL ID Universe (32,312 Valid Anime)"]
+        P1_UNI["Build Valid MAL ID Universe"]
         P1_KIT["Correlate kitsu_id (Fribb > Kitsu API > AniZip > Wikidata)"]
         P1_AL["Correlate anilist_id (AniList API > AniBridge v3 > ARM > Fribb > Kometa > Kitsu)"]
         P1_ADB["Correlate 1-to-1 anidb_id (Fribb > AniBridge v3 :R Scope > Kometa 1-to-1 > AniZip)"]
@@ -178,10 +178,10 @@ flowchart LR
     end
 
     subgraph Pass3["Pass 3: Graph, Sanitization & Canonical Rules"]
-        P3_REL["Typed AniList Franchise Graph (23,543 PREQUEL / SEQUEL / SIDE_STORY Edges)"]
+        P3_REL["Typed AniList Franchise Graph (PREQUEL / SEQUEL / SIDE_STORY Edges)"]
         P3_INH["Transitive Prequel TVDB/TMDB Inheritance"]
         P3_TRK["Trakt Namespace Collision & Cross-Kind Leak Sanitizer"]
-        P3_RUL["Canonical tvdb_rules Unification (10,983 Rules: ep_start -> range_start..range_end)"]
+        P3_RUL["Canonical tvdb_rules Unification (ep_start -> range_start..range_end)"]
         P3_REL --> P3_INH --> P3_TRK --> P3_RUL
     end
 
@@ -304,40 +304,32 @@ erDiagram
 ```mermaid
 sequenceDiagram
     participant Cron as "GitHub Actions (Daily 06:00 UTC / Push)"
-    participant GH_Rel as "GitHub Releases (rolling 'latest')"
+    participant Repo as "Git Repository (main: data/*.db)"
+    participant GH_Rel as "GitHub Releases ('latest' & 'cache-snapshot')"
     participant Harvest as "scripts/harvest_services.py"
     participant APIs as "15 Active Sources & Live APIs"
     participant Correlate as "scripts/correlate_mappings.py"
     participant Validate as "scripts/validate_mappings.py"
-    participant Kodi as "plugin.video.kanso Client (Kodi 21 / 22)"
+    participant Kodi as "service.kanso / plugin.video.kanso (Kodi 21 / 22)"
 
-    Cron->>GH_Rel: Download latest anime_mappings.db into .seed/anime_mappings.db
+    Cron->>Repo: Checkout committed data/*.db baseline
+    Cron->>GH_Rel: Restore .cache/api_cache.db (Actions Cache -> cache-snapshot fallback) & latest seed
     Cron->>Harvest: Run harvest_services.py --data-dir data --cache-dir .cache --seed .seed/anime_mappings.db
-    Harvest->>APIs: Fetch active feeds (AniBridge v3, Fribb, ARM, Kometa, Anime-Lists XML, AniDB, MAL-Dubs, Wikidata)
-    Harvest->>APIs: Batch-harvest delta AniList GraphQL (250/req) & Kitsu Edge API (20/req + mappings)
-    APIs-->>Harvest: Write 15 standalone data/anime_metadata_<service>_<data>.db files
-    Cron->>Correlate: Run correlate_mappings.py --data-dir data --seed .seed/anime_mappings.db
-    Correlate-->>Cron: Emit dist/anime_mappings.db (.xz), dist/anime_metadata.db, dist/manifest.json, dist/correlation_report.json
+    Harvest->>APIs: Refresh active feeds + AniList UPDATED_AT_DESC + 7d seasonal TTL + delta APIs
+    APIs-->>Harvest: Atomically update changed data/anime_metadata_*.db files (content_sha256 gated)
+    Cron->>Correlate: Run correlate_mappings.py --data-dir data --cache-dir .cache --seed .seed/anime_mappings.db
+    Correlate-->>Cron: Emit dist/anime_mappings.db (.xz), dist/anime_metadata.db (.xz), dist/manifest.json, dist/correlation_report.json
     Cron->>Validate: Run validate_mappings.py (PRAGMA integrity_check, EXPLAIN QUERY PLAN, hygiene, monotone coverage, spot checks)
     Validate-->>Cron: Validation passed (0 errors)
-    Cron->>GH_Rel: Upload anime_mappings.db.xz, anime_mappings.db, manifest.json, SHA256SUMS.txt to 'latest' & 'vYYYY.MM.DD'
-    Kodi->>GH_Rel: Poll manifest.json & download anime_mappings.db.xz on update
-    Kodi->>Kodi: Decompress & query via read-only SQLite URI (file:mappings.db?mode=ro)
+    Cron->>Repo: Commit changed data/*.db files & updated README metrics to main
+    Cron->>GH_Rel: Upload dist/* to 'latest' & 'vYYYY.MM.DD' + mirror api_cache.db.zst to 'cache-snapshot'
+    Kodi->>GH_Rel: Poll manifest.json (content_sha256 short-circuit; daily mappings.db, weekly anime_metadata.db)
+    Kodi->>Kodi: Stream-decompress & query via read-only SQLite URI (mode=ro)
 ```
 
 ---
 
-## 3. Source Vetting: Active vs. Retired Upstream Sources
-
-### 3.1 Retired / Excluded Stale Sources
-
-| Retired Source | Upstream Status | Reason for Exclusion & Active Replacement |
-|---|---|---|
-| `manami-project/anime-offline-database` | **ARCHIVED** (`2026-07-04`, read-only at release `2026-27`) | Frozen repository; replaced by direct **AniList GraphQL** (`anime_metadata_anilist_catalog.db`), **Kitsu Edge API** (`anime_metadata_kitsu_catalog.db`), **AniDB Daily Titles**, and active ID aggregators. |
-| `eliasbenb/PlexAniBridge-Mappings` | **ARCHIVED** (`2026-04-05`, read-only) | Superseded by its official active v3 successor **[`anibridge/anibridge-mappings`](https://github.com/anibridge/anibridge-mappings/releases/tag/v3)** (`anime_metadata_anibridge_mappings.db`). |
-| `MALSync/MAL-Sync-Backup` (GitHub raw) | **DEAD (`HTTP 451` takedown on GitHub)** | Dead raw GitHub URL removed; replaced by **`anibridge/anibridge-mappings` v3**, **`Anime-Lists/anime-lists` XML**, and live **`api.ani.zip` / `api.malsync.moe`**. |
-
-### 3.2 Active Vetted Sources & Per-Service Databases (Committed in `data/`)
+## 3. Active Sources & Per-Service Databases (Committed in `data/`)
 
 Live per-build row counts for every service DB are published automatically in the **Pipeline Status & Metrics** table at the top of this README and in `correlation_report.json`.
 
@@ -394,13 +386,13 @@ Live column and relational counts are tracked automatically in `manifest.json` a
 
 Each automated run publishes verified artifacts to the rolling [`latest`](https://github.com/Kanso-Project/database.anime.kanso/releases/tag/latest) and dated `vYYYY.MM.DD` GitHub Releases:
 
-- **`anime_mappings.db.xz`** (`~5.8 MB` LZMA-compressed SQLite database consumed daily by `service.kanso` / `plugin.video.kanso`)
-- **`anime_mappings.db`** (`~19.7 MB` uncompressed SQLite database)
-- **`anime_metadata.db.xz`** (`~5.7 MB` slim `v2.9` LZMA-compressed metadata companion database, `~21.3 MB` raw)
-- **`manifest.json`** (build timestamps, row/rule/alias/franchise/filler counts, per-column coverage metrics, raw `sha256`, and deterministic `content_sha256` digests)
+- **`anime_mappings.db.xz`** (LZMA-compressed SQLite database consumed daily by `service.kanso` / `plugin.video.kanso`)
+- **`anime_mappings.db`** (uncompressed SQLite database)
+- **`anime_metadata.db.xz`** (slim `v2.9` LZMA-compressed metadata companion database)
+- **`manifest.json`** (build timestamps, exact file byte sizes, row/rule/alias/franchise/filler counts, per-column coverage metrics, raw `sha256`, and deterministic `content_sha256` digests)
 - **`correlation_report.json`** (per-service harvest counts, consensus conflict audit, and coverage report)
 - **`SHA256SUMS.txt` / `MD5SUMS.txt`**
-- **`cache-snapshot` prerelease (`api_cache.db.zst`, `~34 MB`)**: Durable single-file SQLite hydration cache mirrored weekly / on `full_seed` alongside the 15 committed `data/*.db` source databases in `main`.
+- **`cache-snapshot` prerelease (`api_cache.db.zst`)**: Durable single-file SQLite hydration cache mirrored alongside the 15 committed `data/*.db` source databases in `main`.
 
 Direct download URLs:
 - `https://github.com/Kanso-Project/database.anime.kanso/releases/download/latest/anime_mappings.db.xz`
