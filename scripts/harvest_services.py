@@ -958,7 +958,7 @@ def _fetch_anilist_5page_batch(id_chunks, var_field="id_in"):
     """Fetch up to 5 Page(perPage: 50) blocks (250 anime IDs) in a single AniList GraphQL request."""
     active_chunks = [c for c in id_chunks if c]
     if not active_chunks:
-        return [], 30
+        return [], 30, True
     var_defs = ", ".join(f"$ids{i}: [Int]" for i in range(len(active_chunks)))
     pages = "\n".join(
         f"  p{i}: Page(page: 1, perPage: 50) {{ media({var_field}: $ids{i}, type: ANIME) {{ {ANILIST_MEDIA_FIELDS} }} }}"
@@ -983,11 +983,11 @@ def _fetch_anilist_5page_batch(id_chunks, var_field="id_in"):
                 rem = parse_int(resp.headers.get("X-RateLimit-Remaining"))
                 payload = json.loads(resp.read().decode("utf-8"))
                 out = []
-                for k, page_obj in (payload.get("data") or {}).items():
+                for _k, page_obj in (payload.get("data") or {}).items():
                     for m in (page_obj or {}).get("media") or []:
                         if isinstance(m, dict) and m.get("id"):
                             out.append(m)
-                return out, (rem if rem is not None else 15)
+                return out, (rem if rem is not None else 15), True
         except urllib.error.HTTPError as e:
             if e.code == 429:
                 retry_after = min(65.0, float(parse_int(e.headers.get("Retry-After")) or 20))
@@ -999,7 +999,49 @@ def _fetch_anilist_5page_batch(id_chunks, var_field="id_in"):
         except Exception as e:
             print(f"  [AniList Error] {e}", flush=True)
             time.sleep(2.0)
-    return [], 15
+    return [], 15, False
+
+
+def _fetch_anilist_recent_updates_batch(pages=5):
+    """Fetch the most recently updated anime on AniList (pages * 50 entries) in 1 GraphQL request."""
+    n_pages = max(1, min(5, int(pages or 5)))
+    blocks = "\n".join(
+        f"  p{i}: Page(page: {i}, perPage: 50) {{ media(type: ANIME, sort: [UPDATED_AT_DESC]) {{ {ANILIST_MEDIA_FIELDS} }} }}"
+        for i in range(1, n_pages + 1)
+    )
+    query = f"query {{\n{blocks}\n}}"
+    body = json.dumps({"query": query}).encode("utf-8")
+    for attempt in range(3):
+        req = urllib.request.Request(
+            ANILIST_GRAPHQL_URL,
+            data=body,
+            headers={
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+                "User-Agent": "Kanso-Mapping-DB/1.0 (+https://github.com/Kanso-Project/database.anime.kanso)",
+            },
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                rem = parse_int(resp.headers.get("X-RateLimit-Remaining"))
+                payload = json.loads(resp.read().decode("utf-8"))
+                out = []
+                for _k, page_obj in (payload.get("data") or {}).items():
+                    for m in (page_obj or {}).get("media") or []:
+                        if isinstance(m, dict) and m.get("id"):
+                            out.append(m)
+                return out, (rem if rem is not None else 15), True
+        except urllib.error.HTTPError as e:
+            if e.code == 429:
+                retry_after = min(65.0, float(parse_int(e.headers.get("Retry-After")) or 20))
+                time.sleep(retry_after + 1.0)
+                continue
+            print(f"  [AniList Recent HTTP {e.code}] {e}", flush=True)
+            break
+        except Exception as e:
+            print(f"  [AniList Recent Error] {e}", flush=True)
+            time.sleep(2.0)
+    return [], 15, False
 
 
 def harvest_anilist_catalog(data_dir, cache_dir, seed_db_path, max_http_batches=200):
@@ -1059,44 +1101,84 @@ def harvest_anilist_catalog(data_dir, cache_dir, seed_db_path, max_http_batches=
         except Exception:
             pass
 
-    for p in glob.glob(os.path.join(cache_dir, "anilist__*.json")) + glob.glob(os.path.join(cache_dir, "anilist_by_id__*.json")):
-        try:
-            with open(p, "r", encoding="utf-8") as f:
-                d = (json.load(f) or {}).get("data")
+    cache = bm.ApiCache(cache_dir)
+    for ns in ("anilist", "anilist_by_id"):
+        for _ckey, d, _fts, _st in cache.iter_namespace(ns):
             if isinstance(d, dict) and d.get("id"):
                 alid = int(d["id"])
                 if alid not in complete_alids:
                     media_by_alid[alid] = d
                     if _is_complete_anilist_payload(d):
                         complete_alids.add(alid)
-        except Exception:
-            pass
 
-    unfetched_alids = sorted(known_anilist_ids - set(media_by_alid.keys()))
+    # 2b. Daily 1-request UPDATED_AT_DESC delta sweep (250 recently modified anime)
+    refreshed_recent = set()
+    if max_http_batches > 0:
+        recent_items, recent_rem, recent_ok = _fetch_anilist_recent_updates_batch(pages=5)
+        if recent_ok and recent_items:
+            upsert_rows = []
+            for m in recent_items:
+                alid = int(m["id"])
+                media_by_alid[alid] = m
+                if _is_complete_anilist_payload(m):
+                    complete_alids.add(alid)
+                refreshed_recent.add(alid)
+                upsert_rows.append(("anilist_by_id", alid, m))
+                mid = bm.parse_pos_int(m.get("idMal")) or mal_by_anilist.get(alid)
+                if mid:
+                    upsert_rows.append(("anilist", mid, m))
+            cache.set_many(upsert_rows)
+            print(
+                f"[AniList Recent] UPDATED_AT_DESC sweep refreshed {len(refreshed_recent):,} entries (rate_rem={recent_rem})",
+                flush=True,
+            )
+
+    # 2c. Filter out 30-day negatively-cached id_in misses and add 7-day stale ONGOING/UPCOMING refresh
+    unfetched_alids = sorted(
+        alid for alid in (known_anilist_ids - set(media_by_alid.keys()))
+        if cache.get("anilist_by_id", alid, max_age_seconds=30 * 86400) != {}
+    )
     upgrade_alids = sorted((known_anilist_ids & set(media_by_alid.keys())) - complete_alids)
-    missing_alids = unfetched_alids + upgrade_alids
+    stale_seasonal_alids = sorted(
+        alid for alid in (
+            bm.parse_pos_int(k)
+            for k in cache.get_stale_keys("anilist_by_id", ("ONGOING", "UPCOMING"), 7 * 86400)
+        )
+        if alid and alid in known_anilist_ids and alid not in refreshed_recent
+        and alid not in unfetched_alids and alid not in upgrade_alids
+    )
+    missing_alids = unfetched_alids + upgrade_alids + stale_seasonal_alids
     print(
         f"[AniList Catalog] Known anilist_ids={len(known_anilist_ids):,}, "
         f"in_cache={len(media_by_alid):,} (v2.7_complete={len(complete_alids):,}), "
-        f"unfetched={len(unfetched_alids):,}, to_upgrade={len(upgrade_alids):,}",
+        f"unfetched={len(unfetched_alids):,}, to_upgrade={len(upgrade_alids):,}, "
+        f"stale_seasonal={len(stale_seasonal_alids):,}",
         flush=True,
     )
 
-    # 3. Fetch missing anilist_ids in 5-page batches (250 IDs per request)
-    cache = bm.ApiCache(cache_dir)
+    # 3. Fetch missing / stale anilist_ids in 5-page batches (250 IDs per request)
     chunks_50 = [missing_alids[i : i + 50] for i in range(0, len(missing_alids), 50)]
     batches_250 = [chunks_50[i : i + 5] for i in range(0, len(chunks_50), 5)]
 
     for b_idx, batch in enumerate(batches_250[:max_http_batches], start=1):
         t_req = time.time()
-        fetched_items, rem = _fetch_anilist_5page_batch(batch, var_field="id_in")
+        fetched_items, rem, ok = _fetch_anilist_5page_batch(batch, var_field="id_in")
+        found_alids = set()
+        upsert_rows = []
         for m in fetched_items:
             alid = int(m["id"])
+            found_alids.add(alid)
             media_by_alid[alid] = m
-            cache.set("anilist_by_id", alid, m)
+            upsert_rows.append(("anilist_by_id", alid, m))
             mid = bm.parse_pos_int(m.get("idMal")) or mal_by_anilist.get(alid)
             if mid:
-                cache.set("anilist", mid, m)
+                upsert_rows.append(("anilist", mid, m))
+        if ok:
+            for chunk in batch:
+                for req_alid in chunk:
+                    if req_alid not in found_alids and req_alid not in media_by_alid:
+                        upsert_rows.append(("anilist_by_id", req_alid, {}, "MISS"))
+        cache.set_many(upsert_rows)
         if b_idx % 5 == 0 or b_idx == len(batches_250):
             print(
                 f"  [AniList id_in batch {b_idx}/{len(batches_250)}] "
@@ -1128,26 +1210,30 @@ def harvest_anilist_catalog(data_dir, cache_dir, seed_db_path, max_http_batches=
         print(f"[AniList Catalog] Querying {len(unlinked_mids):,} unlinked mal_ids via idMal_in ({len(m_batches_250)} batches)...", flush=True)
         for b_idx, batch in enumerate(m_batches_250[:rem_budget], start=1):
             t_req = time.time()
-            fetched_items, rem = _fetch_anilist_5page_batch(batch, var_field="idMal_in")
+            fetched_items, rem, ok = _fetch_anilist_5page_batch(batch, var_field="idMal_in")
             found_mids = set()
+            upsert_rows = []
             for m in fetched_items:
                 alid = int(m["id"])
                 media_by_alid[alid] = m
-                cache.set("anilist_by_id", alid, m)
+                upsert_rows.append(("anilist_by_id", alid, m))
                 mid = bm.parse_pos_int(m.get("idMal"))
                 if mid:
                     found_mids.add(mid)
-                    cache.set("anilist", mid, m)
-            for chunk in batch:
-                for mid in chunk:
-                    if mid not in found_mids:
-                        cache.set("anilist", mid, {})
+                    upsert_rows.append(("anilist", mid, m))
+            if ok:
+                for chunk in batch:
+                    for mid in chunk:
+                        if mid not in found_mids:
+                            upsert_rows.append(("anilist", mid, {}, "MISS"))
+            cache.set_many(upsert_rows)
             if b_idx % 15 == 0:
                 _write_anilist_catalog_db(db_path, media_by_alid, mal_by_anilist)
             elapsed = time.time() - t_req
             sleep_s = max(1.5, 10.8 - elapsed) if rem > 8 else max(12.0, 20.0 - elapsed)
             if b_idx < len(m_batches_250[:rem_budget]):
                 time.sleep(sleep_s)
+    cache.close()
 
     return _write_anilist_catalog_db(db_path, media_by_alid, mal_by_anilist)
 
@@ -1381,14 +1467,10 @@ def harvest_trakt_anizip_simkl_filler(
                 sc.close()
             except Exception:
                 pass
-    for p in glob.glob(os.path.join(cache_dir, "simkl__*.json")):
+    for ckey, d, _fts, _st in cache.iter_namespace("simkl"):
         try:
-            mid = bm.parse_pos_int(os.path.basename(p).split("__")[1].split(".")[0])
-            if not mid or mid in slug_by_mal:
-                continue
-            with open(p, "r", encoding="utf-8") as f:
-                d = (json.load(f) or {}).get("data")
-            if not isinstance(d, dict):
+            mid = bm.parse_pos_int(ckey)
+            if not mid or mid in slug_by_mal or not isinstance(d, dict):
                 continue
             ids = d.get("ids") if isinstance(d.get("ids"), dict) else {}
             item_mal = bm.parse_pos_int(ids.get("mal"))
@@ -1424,13 +1506,11 @@ def harvest_trakt_anizip_simkl_filler(
                 None,
                 "seed",
             )
-    for p in glob.glob(os.path.join(cache_dir, "trakt__*.json")):
+    for ckey, d, _fts, _st in cache.iter_namespace("trakt"):
         try:
-            mid = bm.parse_pos_int(os.path.basename(p).split("__")[1].split(".")[0])
+            mid = bm.parse_pos_int(ckey)
             if not mid:
                 continue
-            with open(p, "r", encoding="utf-8") as f:
-                d = (json.load(f) or {}).get("data")
             if isinstance(d, int) and d > 0:
                 prev = trakt_map.get(mid)
                 trakt_map[mid] = (
@@ -1497,14 +1577,10 @@ def harvest_trakt_anizip_simkl_filler(
 
     # Apply cached trakt_slug lookups (0 HTTP calls) and propagate slugs across siblings sharing trakt_id
     trakt_slug_cache = {}
-    for p in glob.glob(os.path.join(cache_dir, "trakt_slug__*.json")):
+    for ckey, d, _fts, _st in cache.iter_namespace("trakt_slug"):
         try:
-            tid_k = bm.parse_pos_int(os.path.basename(p).split("__")[1].split(".")[0])
-            if not tid_k:
-                continue
-            with open(p, "r", encoding="utf-8") as f:
-                d = (json.load(f) or {}).get("data")
-            if isinstance(d, dict) and d.get("trakt_slug"):
+            tid_k = bm.parse_pos_int(ckey)
+            if tid_k and isinstance(d, dict) and d.get("trakt_slug"):
                 trakt_slug_cache[tid_k] = d
         except Exception:
             pass
@@ -1668,11 +1744,9 @@ def harvest_trakt_anizip_simkl_filler(
             ac.close()
         except Exception:
             pass
-    for p in glob.glob(os.path.join(cache_dir, "anizip__*.json")):
+    for ckey, d, _fts, _st in cache.iter_namespace("anizip"):
         try:
-            mid = bm.parse_pos_int(os.path.basename(p).split("__")[1].split(".")[0])
-            with open(p, "r", encoding="utf-8") as f:
-                d = (json.load(f) or {}).get("data")
+            mid = bm.parse_pos_int(ckey)
             if mid and isinstance(d, dict) and d:
                 az_by_mal[mid] = _anizip_row_from_dict(mid, d)
         except Exception:
@@ -1745,11 +1819,9 @@ def harvest_trakt_anizip_simkl_filler(
             simkl_map[mid] = (
                 mid, sid, None, None, None, None, None, None, None, None, None, None, None, None, "seed",
             )
-    for p in glob.glob(os.path.join(cache_dir, "simkl__*.json")):
+    for ckey, d, _fts, _st in cache.iter_namespace("simkl"):
         try:
-            mid = bm.parse_pos_int(os.path.basename(p).split("__")[1].split(".")[0])
-            with open(p, "r", encoding="utf-8") as f:
-                d = (json.load(f) or {}).get("data")
+            mid = bm.parse_pos_int(ckey)
             if not mid or not isinstance(d, dict) or not d:
                 continue
             ids = d.get("ids") if isinstance(d.get("ids"), dict) else {}
@@ -1895,15 +1967,16 @@ def harvest_trakt_anizip_simkl_filler(
 
     filler_db = os.path.join(data_dir, "anime_metadata_filler_ranges.db")
     show_rows_map = {}
-    for p in glob.glob(os.path.join(cache_dir, "afl__show_*.json")):
+    for ckey, d, _fts, _st in cache.iter_namespace("afl"):
         try:
-            with open(p, "r", encoding="utf-8") as f:
-                d = (json.load(f) or {}).get("data")
+            if not str(ckey).startswith("show_"):
+                continue
             if isinstance(d, dict) and d.get("episodes"):
-                slug = d.get("slug") or os.path.basename(p).split("__show_", 1)[1].rsplit(".", 1)[0]
+                slug = d.get("slug") or str(ckey)[5:]
                 show_rows_map[slug] = (slug, d.get("title"), bm.parse_pos_int(d.get("max_ep")), json.dumps(d.get("episodes"), ensure_ascii=False))
         except Exception:
             pass
+    cache.close()
     range_rows = []
     if seed_db_path and os.path.isfile(seed_db_path):
         try:
@@ -2068,14 +2141,10 @@ def harvest_mal_catalog(data_dir, cache_dir, seed_db_path, max_items=1200, budge
             c.close()
         except Exception:
             pass
-    for p in glob.glob(os.path.join(cache_dir, "jikan__*.json")):
-        try:
-            with open(p, "r", encoding="utf-8") as f:
-                d = (json.load(f) or {}).get("data")
-            if isinstance(d, dict) and d.get("mal_id"):
-                mal_by_id[int(d["mal_id"])] = d
-        except Exception:
-            pass
+    cache = bm.ApiCache(cache_dir)
+    for _ckey, d, _fts, _st in cache.iter_namespace("jikan"):
+        if isinstance(d, dict) and d.get("mal_id"):
+            mal_by_id[int(d["mal_id"])] = d
 
     covered = set()
     for svc_db, tbl in (("anime_metadata_anilist_catalog.db", "anilist_media"), ("anime_metadata_kitsu_catalog.db", "kitsu_media")):
@@ -2090,6 +2159,7 @@ def harvest_mal_catalog(data_dir, cache_dir, seed_db_path, max_items=1200, budge
                 pass
 
     priority_mids = []
+    seen_prio = set()
     if seed_db_path and os.path.isfile(seed_db_path):
         try:
             sc = sqlite3.connect(f"file:{seed_db_path}?mode=ro", uri=True)
@@ -2098,18 +2168,24 @@ def harvest_mal_catalog(data_dir, cache_dir, seed_db_path, max_items=1200, budge
             for mid, sd, yr in sc.execute(f"SELECT mal_id, {sd_col}, year FROM anime"):
                 if mid and int(mid) not in mal_by_id and (not sd or not yr or int(mid) not in covered):
                     priority_mids.append((0 if (not sd or not yr) else 1, int(mid)))
+                    seen_prio.add(int(mid))
             sc.close()
         except Exception:
             pass
+    # Also refresh stale ONGOING / UPCOMING MAL-only cached entries older than 7 days
+    for skey in cache.get_stale_keys("jikan", ("ONGOING", "UPCOMING"), 7 * 86400):
+        mid = bm.parse_pos_int(skey)
+        if mid and mid not in seen_prio and mid not in covered:
+            priority_mids.append((2, mid))
+            seen_prio.add(mid)
     priority_mids.sort()
-    cache = bm.ApiCache(cache_dir)
     to_fetch = [
         mid for _, mid in priority_mids
         if cache.get("jikan", mid, max_age_seconds=30 * 86400) != {}
     ][:max_items]
 
     if to_fetch:
-        print(f"[MAL Catalog] Fetching up to {len(to_fetch):,} MAL-only entries from Tenrai/Jikan (budget={int(budget_seconds)}s)...", flush=True)
+        print(f"[MAL Catalog] Fetching up to {len(to_fetch):,} MAL-only/seasonal entries from Tenrai/Jikan (budget={int(budget_seconds)}s)...", flush=True)
         mal_deadline = time.time() + float(max(60, budget_seconds))
         for idx, mid in enumerate(to_fetch, start=1):
             if time.time() >= mal_deadline:
@@ -2124,6 +2200,7 @@ def harvest_mal_catalog(data_dir, cache_dir, seed_db_path, max_items=1200, budge
                 print(f"  [MAL Catalog {idx}/{len(to_fetch)}] collected={len(mal_by_id):,}", flush=True)
                 _write_mal_catalog_db(db_path, mal_by_id)
             time.sleep(0.08)
+    cache.close()
 
     return _write_mal_catalog_db(db_path, mal_by_id)
 
@@ -2139,7 +2216,7 @@ KITSU_STATUS_MAP = {
 
 def _fetch_kitsu_20_batch(kitsu_ids):
     if not kitsu_ids:
-        return [], {}
+        return [], {}, True
     ids_csv = ",".join(str(x) for x in kitsu_ids)
     url = f"https://kitsu.app/api/edge/anime?filter%5Bid%5D={ids_csv}&page%5Blimit%5D=20&include=mappings"
     for attempt in range(3):
@@ -2157,7 +2234,7 @@ def _fetch_kitsu_20_batch(kitsu_ids):
                 for inc in payload.get("included") or []:
                     if isinstance(inc, dict) and inc.get("type") == "mappings" and inc.get("id"):
                         inc_map[str(inc["id"])] = inc.get("attributes") or {}
-                return payload.get("data") or [], inc_map
+                return payload.get("data") or [], inc_map, True
         except urllib.error.HTTPError as e:
             if e.code == 429:
                 time.sleep(5.0 * (attempt + 1))
@@ -2165,7 +2242,7 @@ def _fetch_kitsu_20_batch(kitsu_ids):
             break
         except Exception:
             time.sleep(1.5)
-    return [], {}
+    return [], {}, False
 
 
 def harvest_kitsu_catalog(data_dir, cache_dir, seed_db_path, max_http_batches=200):
@@ -2215,36 +2292,49 @@ def harvest_kitsu_catalog(data_dir, cache_dir, seed_db_path, max_http_batches=20
         except Exception:
             pass
 
-    for p in glob.glob(os.path.join(cache_dir, "kitsu__*.json")):
-        try:
-            with open(p, "r", encoding="utf-8") as f:
-                d = (json.load(f) or {}).get("data")
-            if isinstance(d, dict) and d.get("kitsu_id"):
-                kitsu_by_id[int(d["kitsu_id"])] = d
-        except Exception:
-            pass
+    cache = bm.ApiCache(cache_dir)
+    for _ckey, d, _fts, _st in cache.iter_namespace("kitsu"):
+        if isinstance(d, dict) and d.get("kitsu_id"):
+            kitsu_by_id[int(d["kitsu_id"])] = d
 
-    unfetched_priority = sorted(priority_kitsu_ids - set(kitsu_by_id.keys()))
-    unfetched_rest = sorted((all_kitsu_ids - priority_kitsu_ids) - set(kitsu_by_id.keys()))
-    to_fetch = unfetched_priority + unfetched_rest
+    # Skip 30-day negatively cached dead Kitsu IDs and add 7-day stale ONGOING/UPCOMING Kitsu refresh
+    stale_kitsu = sorted(
+        kid for kid in (
+            bm.parse_pos_int(k)
+            for k in cache.get_stale_keys("kitsu", ("ONGOING", "UPCOMING"), 7 * 86400)
+        )
+        if kid and kid in all_kitsu_ids
+    )
+    unfetched_priority = sorted(
+        kid for kid in (priority_kitsu_ids - set(kitsu_by_id.keys()))
+        if cache.get("kitsu", kid, max_age_seconds=30 * 86400) != {}
+    )
+    unfetched_rest = sorted(
+        kid for kid in ((all_kitsu_ids - priority_kitsu_ids) - set(kitsu_by_id.keys()))
+        if cache.get("kitsu", kid, max_age_seconds=30 * 86400) != {}
+    )
+    to_fetch = unfetched_priority + stale_kitsu + unfetched_rest
     print(
         f"[Kitsu Catalog] Known kitsu_ids={len(all_kitsu_ids):,}, in_cache={len(kitsu_by_id):,}, "
-        f"priority_unfetched={len(unfetched_priority):,}, rest_unfetched={len(unfetched_rest):,}",
+        f"priority_unfetched={len(unfetched_priority):,}, stale_seasonal={len(stale_kitsu):,}, "
+        f"rest_unfetched={len(unfetched_rest):,}",
         flush=True,
     )
 
     import concurrent.futures
-    cache = bm.ApiCache(cache_dir)
     chunks_20 = [to_fetch[i : i + 20] for i in range(0, len(to_fetch), 20)][:max_http_batches]
     for wave_start in range(0, len(chunks_20), 40):
         wave = chunks_20[wave_start : wave_start + 40]
         with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
             results = list(pool.map(_fetch_kitsu_20_batch, wave))
-        for items, inc_map in results:
+        upsert_rows = []
+        for req_chunk, (items, inc_map, ok) in zip(wave, results):
+            found_kids = set()
             for item in items:
                 kid = bm.parse_pos_int(item.get("id"))
                 if not kid:
                     continue
+                found_kids.add(kid)
                 attrs = item.get("attributes") or {}
                 rels = ((item.get("relationships") or {}).get("mappings") or {}).get("data") or []
                 ext_mappings = {}
@@ -2261,11 +2351,17 @@ def harvest_kitsu_catalog(data_dir, cache_dir, seed_db_path, max_http_batches=20
                     "external_mappings": ext_mappings,
                 }
                 kitsu_by_id[kid] = rec_obj
-                cache.set("kitsu", kid, rec_obj)
+                upsert_rows.append(("kitsu", kid, rec_obj))
+            if ok:
+                for req_kid in req_chunk:
+                    if req_kid not in found_kids and req_kid not in kitsu_by_id:
+                        upsert_rows.append(("kitsu", req_kid, {}, "MISS"))
+        cache.set_many(upsert_rows)
         done = min(wave_start + 40, len(chunks_20))
         print(f"  [Kitsu batch {done}/{len(chunks_20)}] collected={len(kitsu_by_id):,}", flush=True)
         if done % 120 == 0:
             _write_kitsu_catalog_db(db_path, kitsu_by_id, mal_by_kitsu)
+    cache.close()
 
     return _write_kitsu_catalog_db(db_path, kitsu_by_id, mal_by_kitsu)
 
@@ -2411,6 +2507,15 @@ def main():
     parser.add_argument("--only-kitsu", action="store_true", help="Only run Kitsu catalog harvester")
     parser.add_argument("--only-mal", action="store_true", help="Only run MAL catalog harvester")
     args = parser.parse_args()
+
+    # One-time migration of legacy flat JSON files into SQLite api_cache.db
+    _mig_cache = bm.ApiCache(args.cache_dir)
+    try:
+        migrated_n = _mig_cache.migrate_flat_json_dir(remove_migrated=True)
+        if migrated_n:
+            print(f"[ApiCache] Migrated {migrated_n:,} legacy flat JSON files -> {os.path.join(args.cache_dir, 'api_cache.db')}", flush=True)
+    finally:
+        _mig_cache.close()
 
     if args.only_kitsu:
         harvest_kitsu_catalog(args.data_dir, args.cache_dir, args.seed, max_http_batches=args.max_kitsu_batches)

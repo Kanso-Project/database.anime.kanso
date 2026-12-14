@@ -452,6 +452,17 @@ def validate_metadata_database(meta_db_path, min_rows=30000):
         ).fetchone()[0]
         if html_syn > 0:
             errors.append(f"metadata DB contains {html_syn} synopses with raw HTML tags")
+        tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+        forbidden_tables = {"anime_aliases", "metadata_fts", "franchise_links", "filler_ranges"}
+        present_forbidden = sorted(tables & forbidden_tables)
+        if present_forbidden:
+            errors.append(f"metadata DB contains dropped duplicate tables: {present_forbidden}")
+        mcols = {r[1] for r in conn.execute("PRAGMA table_info(anime_metadata)").fetchall()}
+        if "provenance_json" in mcols:
+            errors.append("metadata DB should not ship runtime-unused provenance_json column")
+        bmeta = dict(conn.execute("SELECT key, value FROM build_meta").fetchall()) if "build_meta" in tables else {}
+        if len(str(bmeta.get("content_sha256") or "")) != 64:
+            errors.append("metadata DB build_meta missing 64-char content_sha256")
     finally:
         conn.close()
     return errors

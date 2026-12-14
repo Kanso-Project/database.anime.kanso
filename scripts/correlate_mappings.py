@@ -98,7 +98,29 @@ def _pick_consensus(claims_with_weight):
     return winner_val, winner_src, had_conflict
 
 
-def correlate_all_services(data_dir, seed_path, output_mappings_path, output_metadata_path, report_path, compress_xz=True):
+def _compute_logical_sha256(parts):
+    """Compute a deterministic SHA-256 over sorted logical rows (excluding volatile timestamps)."""
+    import hashlib
+    h = hashlib.sha256()
+    for tag, rows in parts:
+        h.update(str(tag).encode("utf-8"))
+        h.update(b"\x00")
+        for row in rows:
+            h.update(json.dumps(row, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8"))
+            h.update(b"\n")
+    return h.hexdigest()
+
+
+def correlate_all_services(
+    data_dir,
+    seed_path,
+    output_mappings_path,
+    output_metadata_path,
+    report_path,
+    compress_xz=True,
+    cache_dir=".cache",
+    previous_manifest_path=None,
+):
     t0 = time.perf_counter()
 
     # 1. Load baseline seed records (preserving verified legacy IDs/titles from .seed/anime_mappings_original.db)
@@ -1154,10 +1176,13 @@ def correlate_all_services(data_dir, seed_path, output_mappings_path, output_met
         })
 
     # 5. Map Filler Ranges using full pre-trimmed aliases & complete SEQUEL chains
-    cache = bm.ApiCache(".cache")
-    filler_ranges, filler_shows = bm.hydrate_and_map_filler_ranges(
-        records, aliases_map, franchise_links, cache, ep_counts, deadline=time.time() + 15.0
-    )
+    cache = bm.ApiCache(cache_dir)
+    try:
+        filler_ranges, filler_shows = bm.hydrate_and_map_filler_ranges(
+            records, aliases_map, franchise_links, cache, ep_counts, deadline=time.time() + 15.0
+        )
+    finally:
+        cache.close()
     if not filler_ranges and seed_path and os.path.isfile(seed_path):
         try:
             sc = _ro_conn(seed_path)
@@ -1191,6 +1216,35 @@ def correlate_all_services(data_dir, seed_path, output_mappings_path, output_met
     schedule_ids = {k: v for k, v in schedule_ids.items() if k in records and any(x is not None and x != "" for x in v)}
     filler_ranges = [r for r in filler_ranges if r[0] in records]
 
+    prev_manifest = {}
+    if previous_manifest_path and os.path.isfile(previous_manifest_path):
+        try:
+            with open(previous_manifest_path, "r", encoding="utf-8") as pmf:
+                prev_manifest = json.load(pmf) or {}
+        except Exception:
+            prev_manifest = {}
+    prev_files = prev_manifest.get("files") if isinstance(prev_manifest.get("files"), dict) else {}
+    now_iso = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    mappings_content_sha = _compute_logical_sha256([
+        ("anime", [(mid, [records[mid].get(c) for c in bm.REQUIRED_COLUMNS]) for mid in sorted(records.keys())]),
+        ("rules", sorted(
+            (rl["mal_id"], rl.get("tvdb_id"), rl.get("season"), rl.get("part"), rl.get("rule_type"),
+             rl.get("range_start"), rl.get("range_end"), rl.get("ep_start"), rl.get("source"))
+            for rl in all_rules
+        )),
+        ("aliases", [(mid, norm, val[0], val[1]) for (mid, norm), val in sorted(slim_aliases.items())]),
+        ("franchise", [(mid, rel_mid, rtype, src) for (mid, rel_mid, rtype), src in sorted(franchise_links.items())]),
+        ("schedule", [(mid, list(val)) for mid, val in sorted(schedule_ids.items())]),
+        ("filler", sorted(filler_ranges)),
+    ])
+    prev_raw_info = prev_files.get("raw") or {}
+    map_built_at = (
+        prev_raw_info.get("built_at_utc") or prev_manifest.get("generated_at_utc")
+        if (prev_raw_info.get("content_sha256") == mappings_content_sha and (prev_raw_info.get("built_at_utc") or prev_manifest.get("generated_at_utc")))
+        else now_iso
+    )
+
     stats = bm.compute_stats(records)
     bm.write_sqlite_database(
         output_mappings_path,
@@ -1202,12 +1256,75 @@ def correlate_all_services(data_dir, seed_path, output_mappings_path, output_met
         schedule_ids=schedule_ids,
         filler_ranges=filler_ranges,
         filler_shows=filler_shows,
+        content_sha256=mappings_content_sha,
+        built_at_utc=map_built_at,
     )
 
-    # 6. Build Comprehensive Correlated dist/anime_metadata.db
+    # 6. Build Slim Correlated dist/anime_metadata.db (drops provenance_json, duplicate aliases/FTS/franchise/filler)
+    metadata_content_sha = None
+    meta_built_at = now_iso
     if output_metadata_path:
+        metadata_content_sha = _compute_logical_sha256([
+            ("meta", [
+                (
+                    mid,
+                    records[mid].get("mal_title"),
+                    records[mid].get("title_english"),
+                    (rich_meta.get(mid) or {}).get("title_native"),
+                    records[mid].get("mal_picture"),
+                    records[mid].get("anime_media_type"),
+                    records[mid].get("global_media_type"),
+                    records[mid].get("status"),
+                    records[mid].get("episodes"),
+                    records[mid].get("duration"),
+                    records[mid].get("score"),
+                    records[mid].get("year"),
+                    records[mid].get("anime_season"),
+                    records[mid].get("start_date"),
+                    (rich_meta.get(mid) or {}).get("end_date"),
+                    records[mid].get("genres"),
+                    records[mid].get("studios"),
+                    (rich_meta.get(mid) or {}).get("synopsis"),
+                    (rich_meta.get(mid) or {}).get("age_rating"),
+                    (rich_meta.get(mid) or {}).get("banner_image"),
+                    (rich_meta.get(mid) or {}).get("trailer_yt_id"),
+                    (rich_meta.get(mid) or {}).get("country_of_origin"),
+                    (rich_meta.get(mid) or {}).get("dub_status"),
+                )
+                for mid in sorted(records.keys())
+            ]),
+            ("ext", [
+                (
+                    mid,
+                    records[mid].get("mal_dub_id"),
+                    records[mid].get("anilist_id"),
+                    records[mid].get("kitsu_id"),
+                    records[mid].get("anidb_id"),
+                    records[mid].get("simkl_id"),
+                    records[mid].get("thetvdb_id"),
+                    records[mid].get("themoviedb_id"),
+                    records[mid].get("imdb_id"),
+                    records[mid].get("trakt_id"),
+                    records[mid].get("trakt_slug"),
+                    list(schedule_ids.get(mid) or (None,) * 7),
+                )
+                for mid in sorted(records.keys())
+            ]),
+        ])
+        prev_meta_info = prev_files.get("metadata_raw") or {}
+        if prev_meta_info.get("content_sha256") == metadata_content_sha and prev_meta_info.get("built_at_utc"):
+            meta_built_at = prev_meta_info["built_at_utc"]
         _write_correlated_metadata_db(
-            output_metadata_path, records, aliases_map, franchise_links, filler_ranges, provenance, rich_meta, schedule_ids
+            output_metadata_path,
+            records,
+            aliases_map,
+            franchise_links,
+            filler_ranges,
+            provenance,
+            rich_meta,
+            schedule_ids,
+            content_sha256=metadata_content_sha,
+            built_at_utc=meta_built_at,
         )
 
     # 7. Compress & Write Manifest + Correlation Report
@@ -1226,7 +1343,6 @@ def correlate_all_services(data_dir, seed_path, output_mappings_path, output_met
     valid_rules_count = conn_check.execute("SELECT COUNT(*) FROM tvdb_rules").fetchone()[0]
     conn_check.close()
 
-    now_iso = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     manifest = {
         "schema_version": bm.SCHEMA_VERSION,
         "generated_at_utc": now_iso,
@@ -1241,7 +1357,13 @@ def correlate_all_services(data_dir, seed_path, output_mappings_path, output_met
         "filler_show_count": filler_shows,
         "build_seconds": round(time.perf_counter() - t0, 2),
         "files": {
-            "raw": {"filename": os.path.basename(output_mappings_path), "size_bytes": raw_size, "sha256": raw_sha},
+            "raw": {
+                "filename": os.path.basename(output_mappings_path),
+                "size_bytes": raw_size,
+                "sha256": raw_sha,
+                "content_sha256": mappings_content_sha,
+                "built_at_utc": map_built_at,
+            },
         },
         "coverage": stats["columns"],
     }
@@ -1258,6 +1380,8 @@ def correlate_all_services(data_dir, seed_path, output_mappings_path, output_met
             "filename": os.path.basename(output_metadata_path),
             "size_bytes": meta_raw_size,
             "sha256": meta_raw_sha,
+            "content_sha256": metadata_content_sha,
+            "built_at_utc": meta_built_at,
         }
         if compress_xz:
             meta_xz_path = f"{output_metadata_path}.xz"
@@ -1327,7 +1451,19 @@ def correlate_all_services(data_dir, seed_path, output_mappings_path, output_met
     return report
 
 
-def _write_correlated_metadata_db(db_path, records, full_aliases_map, franchise_links, filler_ranges, provenance, rich_meta=None, schedule_ids=None):
+def _write_correlated_metadata_db(
+    db_path,
+    records,
+    full_aliases_map,
+    franchise_links,
+    filler_ranges,
+    provenance,
+    rich_meta=None,
+    schedule_ids=None,
+    content_sha256=None,
+    built_at_utc=None,
+):
+    """Write slim correlated anime_metadata.db (anime_metadata + external_ids + build_meta; drops duplicated aliases/FTS/franchise/filler & provenance_json)."""
     os.makedirs(os.path.dirname(os.path.abspath(db_path)), exist_ok=True)
     if os.path.exists(db_path):
         os.remove(db_path)
@@ -1362,8 +1498,7 @@ def _write_correlated_metadata_db(db_path, records, full_aliases_map, franchise_
             banner_image TEXT,
             trailer_yt_id TEXT,
             country_of_origin TEXT,
-            dub_status TEXT,
-            provenance_json TEXT
+            dub_status TEXT
         )
         """
     )
@@ -1388,39 +1523,6 @@ def _write_correlated_metadata_db(db_path, records, full_aliases_map, franchise_
             anime_planet_id TEXT,
             animenewsnetwork_id INTEGER,
             animecountdown_id INTEGER
-        )
-        """
-    )
-    conn.execute(
-        """
-        CREATE TABLE anime_aliases (
-            mal_id INTEGER NOT NULL,
-            alias TEXT NOT NULL,
-            alias_norm TEXT NOT NULL,
-            source_type TEXT NOT NULL,
-            PRIMARY KEY (mal_id, alias_norm)
-        )
-        """
-    )
-    conn.execute(
-        """
-        CREATE TABLE franchise_links (
-            mal_id INTEGER NOT NULL,
-            related_mal_id INTEGER NOT NULL,
-            relation_type TEXT NOT NULL,
-            source TEXT NOT NULL,
-            PRIMARY KEY (mal_id, related_mal_id, relation_type)
-        ) WITHOUT ROWID
-        """
-    )
-    conn.execute(
-        """
-        CREATE TABLE filler_ranges (
-            mal_id INTEGER NOT NULL,
-            ep_start INTEGER NOT NULL,
-            ep_end INTEGER NOT NULL,
-            filler_type TEXT NOT NULL,
-            PRIMARY KEY (mal_id, ep_start)
         )
         """
     )
@@ -1458,7 +1560,6 @@ def _write_correlated_metadata_db(db_path, records, full_aliases_map, franchise_
             rm.get("trailer_yt_id"),
             rm.get("country_of_origin"),
             rm.get("dub_status"),
-            json.dumps(provenance.get(mid) or {}, ensure_ascii=False),
         ))
         sc = schedule_ids.get(mid) or (None, None, None, None, None, None, None)
         ext_rows.append((
@@ -1481,81 +1582,39 @@ def _write_correlated_metadata_db(db_path, records, full_aliases_map, franchise_
             sc[5],
             sc[6],
         ))
-    conn.executemany("INSERT INTO anime_metadata VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", meta_rows)
+    conn.executemany("INSERT INTO anime_metadata VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", meta_rows)
     conn.executemany("INSERT INTO external_ids VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", ext_rows)
-    alias_rows = [
-        (mid, val[0], norm, val[1])
-        for (mid, norm), val in sorted(full_aliases_map.items())
-        if mid in records
-    ]
-    conn.executemany("INSERT OR IGNORE INTO anime_aliases VALUES (?,?,?,?)", alias_rows)
-    link_rows = [
-        (mid, rel_mid, rtype, src)
-        for (mid, rel_mid, rtype), src in sorted((franchise_links or {}).items())
-        if mid in records and rel_mid in records and mid != rel_mid
-    ]
-    conn.executemany("INSERT OR IGNORE INTO franchise_links VALUES (?,?,?,?)", link_rows)
-    conn.executemany("INSERT OR IGNORE INTO filler_ranges VALUES (?,?,?,?)", filler_ranges)
 
     conn.execute("CREATE INDEX idx_meta_year_season ON anime_metadata(year, anime_season)")
-    conn.execute("CREATE INDEX idx_meta_aliases_norm ON anime_aliases(alias_norm)")
-    conn.execute("CREATE INDEX idx_meta_aliases_mal ON anime_aliases(mal_id)")
     conn.execute("CREATE INDEX idx_ext_anilist ON external_ids(anilist_id) WHERE anilist_id IS NOT NULL")
     conn.execute("CREATE INDEX idx_ext_tvdb ON external_ids(thetvdb_id) WHERE thetvdb_id IS NOT NULL")
     conn.execute("CREATE INDEX idx_ext_livechart ON external_ids(livechart_id) WHERE livechart_id IS NOT NULL")
 
-    # Build FTS5 search index across romaji, english, native, and all multilingual aliases
-    conn.execute(
-        "CREATE VIRTUAL TABLE metadata_fts USING fts5("
-        "mal_title, title_english, title_native, aliases_text, "
-        "content='', tokenize='unicode61 remove_diacritics 2')"
-    )
-    aliases_by_mid = collections.defaultdict(list)
-    for mid, alias_str, _norm, _stype in alias_rows:
-        aliases_by_mid[mid].append(alias_str)
-    fts_rows = [
-        (
-            mid,
-            records[mid].get("mal_title") or "",
-            records[mid].get("title_english") or "",
-            (rich_meta.get(mid) or {}).get("title_native") or "",
-            " | ".join(aliases_by_mid.get(mid, ())),
-        )
-        for mid in sorted(records.keys())
+    bmeta = [
+        ("schema_version", bm.SCHEMA_VERSION),
+        ("built_at_utc", built_at_utc or datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")),
+        ("row_count", str(len(meta_rows))),
+        ("external_id_count", str(len(ext_rows))),
+        ("synopsis_count", str(synopsis_count)),
     ]
-    if fts_rows:
-        conn.executemany(
-            "INSERT INTO metadata_fts (rowid, mal_title, title_english, title_native, aliases_text) VALUES (?, ?, ?, ?, ?)",
-            fts_rows,
-        )
-        conn.execute("INSERT INTO metadata_fts(metadata_fts) VALUES('optimize')")
-
-    conn.executemany(
-        "INSERT INTO build_meta (key, value) VALUES (?, ?)",
-        [
-            ("schema_version", bm.SCHEMA_VERSION),
-            ("built_at_utc", datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")),
-            ("row_count", str(len(meta_rows))),
-            ("alias_count", str(len(alias_rows))),
-            ("external_id_count", str(len(ext_rows))),
-            ("franchise_link_count", str(len(link_rows))),
-            ("filler_range_count", str(len(filler_ranges))),
-            ("synopsis_count", str(synopsis_count)),
-        ],
-    )
+    if content_sha256:
+        bmeta.append(("content_sha256", str(content_sha256)))
+    conn.executemany("INSERT INTO build_meta (key, value) VALUES (?, ?)", bmeta)
     conn.commit()
     conn.execute("ANALYZE")
     conn.execute("VACUUM")
     conn.close()
-    print(f"[OK] Built comprehensive correlated metadata DB: {db_path} ({os.path.getsize(db_path):,} bytes, {len(alias_rows):,} aliases, {synopsis_count:,} synopses)")
+    print(f"[OK] Built slim correlated metadata DB: {db_path} ({os.path.getsize(db_path):,} bytes, {len(meta_rows):,} rows, {synopsis_count:,} synopses)")
 
 
 def main():
     parser = argparse.ArgumentParser(description="Correlate per-service databases into anime_mappings.db and anime_metadata.db")
     parser.add_argument("--data-dir", default="data", help="Directory containing anime_metadata_<service>_<data>.db files")
+    parser.add_argument("--cache-dir", default=".cache", help="Persistent SQLite API cache directory")
     parser.add_argument("--seed", default="dist/anime_mappings.db", help="Seed DB for legacy baseline continuity")
+    parser.add_argument("--previous-manifest", default="", help="Optional prior manifest.json to keep unchanged timestamps binary-stable")
     parser.add_argument("--output-mappings", default="dist/anime_mappings.db", help="Output lean anime_mappings.db path")
-    parser.add_argument("--output-metadata", default="dist/anime_metadata.db", help="Output comprehensive anime_metadata.db path")
+    parser.add_argument("--output-metadata", default="dist/anime_metadata.db", help="Output slim anime_metadata.db path")
     parser.add_argument("--report", default="dist/correlation_report.json", help="Output correlation audit report JSON")
     args = parser.parse_args()
     correlate_all_services(
@@ -1565,6 +1624,8 @@ def main():
         args.output_metadata,
         args.report,
         compress_xz=True,
+        cache_dir=args.cache_dir,
+        previous_manifest_path=args.previous_manifest or None,
     )
     return 0
 

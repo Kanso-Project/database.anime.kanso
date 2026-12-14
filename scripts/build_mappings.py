@@ -30,7 +30,7 @@ import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
 
-SCHEMA_VERSION = "2.8"
+SCHEMA_VERSION = "2.9"
 
 SOURCE_URLS = {
     "fribb": "https://raw.githubusercontent.com/Fribb/anime-lists/master/anime-list-full.json",
@@ -476,43 +476,250 @@ def _http_post_json(url, payload, timeout=20, retries=2):
     raise RuntimeError(f"POST {url} failed: {last_exc}")
 
 
+def _infer_cache_status(namespace, data):
+    """Infer normalized media status ('ONGOING','UPCOMING','FINISHED','MISS') for SQLite TTL queries."""
+    if data == {} or data == 0 or data is None:
+        return "MISS"
+    if not isinstance(data, dict):
+        return None
+    ns = str(namespace or "")
+    if ns in ("anilist", "anilist_by_id"):
+        st = str(data.get("status") or "").upper()
+        if st in ("RELEASING", "HIATUS"):
+            return "ONGOING"
+        if st == "NOT_YET_RELEASED":
+            return "UPCOMING"
+        if st in ("FINISHED", "CANCELLED"):
+            return "FINISHED"
+        return None
+    if ns == "jikan":
+        st = str(data.get("status") or "").lower()
+        if "airing" in st:
+            return "ONGOING"
+        if "not yet" in st:
+            return "UPCOMING"
+        if "finished" in st:
+            return "FINISHED"
+        return None
+    if ns == "kitsu":
+        attrs = data.get("attributes") if isinstance(data.get("attributes"), dict) else {}
+        st = str(attrs.get("status") or "").upper()
+        if st == "CURRENT":
+            return "ONGOING"
+        if st in ("UPCOMING", "TBA", "UNRELEASED"):
+            return "UPCOMING"
+        if st == "FINISHED":
+            return "FINISHED"
+        return None
+    return None
+
+
 class ApiCache:
-    """Persistent thread-safe JSON response cache under --cache-dir for incremental API hydration."""
+    """Persistent thread-safe SQLite response cache (<cache_dir>/api_cache.db) with flat-JSON migration."""
 
     def __init__(self, cache_dir):
         self.cache_dir = cache_dir
         self._lock = threading.Lock()
+        self._conn = None
+        self.db_path = os.path.join(cache_dir, "api_cache.db") if cache_dir else None
         if cache_dir:
             os.makedirs(cache_dir, exist_ok=True)
+            self._init_db()
+
+    def _init_db(self):
+        conn = sqlite3.connect(self.db_path, timeout=30.0, check_same_thread=False)
+        conn.execute("PRAGMA journal_mode=DELETE")
+        conn.execute("PRAGMA synchronous=NORMAL")
+        conn.execute("PRAGMA temp_store=MEMORY")
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS api_cache (
+                namespace TEXT NOT NULL,
+                cache_key TEXT NOT NULL,
+                fetched_at REAL NOT NULL,
+                status TEXT,
+                payload_json TEXT NOT NULL,
+                PRIMARY KEY (namespace, cache_key)
+            )
+            """
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_api_cache_ns_status ON api_cache (namespace, status, fetched_at)"
+        )
+        conn.commit()
+        self._conn = conn
+
+    def close(self):
+        with self._lock:
+            if self._conn is not None:
+                try:
+                    self._conn.commit()
+                    self._conn.close()
+                except Exception:
+                    pass
+                self._conn = None
+
+    def __del__(self):
+        try:
+            self.close()
+        except Exception:
+            pass
 
     def _path(self, namespace, key):
         safe_key = re.sub(r"[^A-Za-z0-9_.-]", "_", str(key))
         return os.path.join(self.cache_dir, f"{namespace}__{safe_key}.json")
 
-    def get(self, namespace, key, max_age_seconds=7 * 86400):
+    def get_with_meta(self, namespace, key):
+        """Return (data, fetched_at, status) or None if not present."""
         if not self.cache_dir:
             return None
-        path = self._path(namespace, key)
-        if not os.path.isfile(path):
-            return None
-        try:
-            with open(path, "r", encoding="utf-8") as f:
-                doc = json.load(f)
-            if time.time() - float(doc.get("fetched_at", 0)) > max_age_seconds:
-                return None
-            return doc.get("data")
-        except Exception:
-            return None
-
-    def set(self, namespace, key, data):
-        if not self.cache_dir:
-            return
-        path = self._path(namespace, key)
-        tmp = f"{path}.{threading.get_ident()}.tmp"
+        skey = str(key)
         with self._lock:
-            with open(tmp, "w", encoding="utf-8") as f:
-                json.dump({"fetched_at": time.time(), "data": data}, f)
-            os.replace(tmp, path)
+            if self._conn is not None:
+                row = self._conn.execute(
+                    "SELECT payload_json, fetched_at, status FROM api_cache WHERE namespace=? AND cache_key=?",
+                    (str(namespace), skey),
+                ).fetchone()
+                if row is not None:
+                    try:
+                        return json.loads(row[0]), float(row[1]), row[2]
+                    except Exception:
+                        return None
+        # Fallback for unmigrated flat JSON file
+        path = self._path(namespace, key)
+        if os.path.isfile(path):
+            try:
+                with open(path, "r", encoding="utf-8") as f:
+                    doc = json.load(f)
+                data = doc.get("data")
+                return data, float(doc.get("fetched_at", 0)), _infer_cache_status(namespace, data)
+            except Exception:
+                return None
+        return None
+
+    def get(self, namespace, key, max_age_seconds=7 * 86400):
+        res = self.get_with_meta(namespace, key)
+        if res is None:
+            return None
+        data, fetched_at, _status = res
+        if max_age_seconds is not None and (time.time() - fetched_at > max_age_seconds):
+            return None
+        return data
+
+    def set(self, namespace, key, data, status=None, fetched_at=None):
+        if not self.cache_dir or self._conn is None:
+            return
+        ts = float(fetched_at if fetched_at is not None else time.time())
+        st = status if status is not None else _infer_cache_status(namespace, data)
+        payload = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
+        with self._lock:
+            self._conn.execute(
+                "INSERT OR REPLACE INTO api_cache (namespace, cache_key, fetched_at, status, payload_json) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (str(namespace), str(key), ts, st, payload),
+            )
+            self._conn.commit()
+
+    def set_many(self, rows):
+        """Bulk transactional upsert of (namespace, key, data, status, fetched_at) tuples."""
+        if not self.cache_dir or self._conn is None or not rows:
+            return
+        now_ts = time.time()
+        batch = []
+        for item in rows:
+            ns, key, data = item[0], item[1], item[2]
+            st = item[3] if len(item) > 3 and item[3] is not None else _infer_cache_status(ns, data)
+            ts = float(item[4]) if len(item) > 4 and item[4] is not None else now_ts
+            batch.append((str(ns), str(key), ts, st, json.dumps(data, ensure_ascii=False, separators=(",", ":"))))
+        with self._lock:
+            self._conn.executemany(
+                "INSERT OR REPLACE INTO api_cache (namespace, cache_key, fetched_at, status, payload_json) "
+                "VALUES (?, ?, ?, ?, ?)",
+                batch,
+            )
+            self._conn.commit()
+
+    def iter_namespace(self, namespace):
+        """Yield (cache_key, data, fetched_at, status) for every entry in *namespace*."""
+        if not self.cache_dir or self._conn is None:
+            return
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT cache_key, payload_json, fetched_at, status FROM api_cache WHERE namespace=?",
+                (str(namespace),),
+            ).fetchall()
+        for ckey, pjson, fts, st in rows:
+            try:
+                yield ckey, json.loads(pjson), float(fts), st
+            except Exception:
+                continue
+
+    def get_stale_keys(self, namespace, statuses, max_age_seconds):
+        """Return list of cache_keys in *namespace* whose status is in *statuses* and age > *max_age_seconds*."""
+        if not self.cache_dir or self._conn is None or not statuses:
+            return []
+        cutoff = time.time() - float(max_age_seconds)
+        ph = ",".join("?" for _ in statuses)
+        with self._lock:
+            rows = self._conn.execute(
+                f"SELECT cache_key FROM api_cache WHERE namespace=? AND status IN ({ph}) AND fetched_at < ?",
+                (str(namespace), *statuses, cutoff),
+            ).fetchall()
+        return [r[0] for r in rows]
+
+    def migrate_flat_json_dir(self, remove_migrated=True):
+        """One-time migration of legacy <ns>__<key>.json files into api_cache.db."""
+        if not self.cache_dir or self._conn is None or not os.path.isdir(self.cache_dir):
+            return 0
+        migrated = 0
+        batch = []
+        to_remove = []
+        for entry in os.scandir(self.cache_dir):
+            if not entry.is_file() or not entry.name.endswith(".json") or "__" not in entry.name:
+                continue
+            if entry.name.startswith("bulk_"):
+                continue
+            ns, rest = entry.name[:-5].split("__", 1)
+            if not ns or not rest:
+                continue
+            try:
+                with open(entry.path, "r", encoding="utf-8") as f:
+                    doc = json.load(f)
+                if not isinstance(doc, dict) or "data" not in doc:
+                    continue
+                data = doc.get("data")
+                fts = float(doc.get("fetched_at") or entry.stat().st_mtime)
+                st = _infer_cache_status(ns, data)
+                batch.append((ns, rest, fts, st, json.dumps(data, ensure_ascii=False, separators=(",", ":"))))
+                to_remove.append(entry.path)
+            except Exception:
+                continue
+            if len(batch) >= 2000:
+                with self._lock:
+                    self._conn.executemany(
+                        "INSERT OR IGNORE INTO api_cache (namespace, cache_key, fetched_at, status, payload_json) "
+                        "VALUES (?, ?, ?, ?, ?)",
+                        batch,
+                    )
+                    self._conn.commit()
+                migrated += len(batch)
+                batch.clear()
+        if batch:
+            with self._lock:
+                self._conn.executemany(
+                    "INSERT OR IGNORE INTO api_cache (namespace, cache_key, fetched_at, status, payload_json) "
+                    "VALUES (?, ?, ?, ?, ?)",
+                    batch,
+                )
+                self._conn.commit()
+            migrated += len(batch)
+        if remove_migrated and to_remove:
+            for p in to_remove:
+                try:
+                    os.remove(p)
+                except OSError:
+                    pass
+        return migrated
 
 
 def load_source_blob(
@@ -2867,7 +3074,19 @@ def finalize_parts_and_uniqueness(records, seed_ids=None, canonical_mal_ids=None
     return pruned
 
 
-def write_sqlite_database(output_path, records, rules, stats, aliases_map=None, franchise_links=None, schedule_ids=None, filler_ranges=None, filler_shows=0):
+def write_sqlite_database(
+    output_path,
+    records,
+    rules,
+    stats,
+    aliases_map=None,
+    franchise_links=None,
+    schedule_ids=None,
+    filler_ranges=None,
+    filler_shows=0,
+    content_sha256=None,
+    built_at_utc=None,
+):
     """Write normalized anime_mappings.db, build indexes, run ANALYZE + VACUUM."""
     out_dir = os.path.dirname(os.path.abspath(output_path))
     if out_dir:
@@ -3018,7 +3237,7 @@ def write_sqlite_database(output_path, records, rules, stats, aliases_map=None, 
 
         meta_rows = [
             ("schema_version", SCHEMA_VERSION),
-            ("built_at_utc", datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")),
+            ("built_at_utc", built_at_utc or datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")),
             ("row_count", str(len(records))),
             ("rule_count", str(len(dedup_rules))),
             ("alias_count", str(len(alias_rows))),
@@ -3028,6 +3247,8 @@ def write_sqlite_database(output_path, records, rules, stats, aliases_map=None, 
             ("filler_show_count", str(int(filler_shows or 0))),
             ("coverage_json", json.dumps(stats)),
         ]
+        if content_sha256:
+            meta_rows.append(("content_sha256", str(content_sha256)))
         conn.executemany("INSERT INTO build_meta (key, value) VALUES (?, ?)", meta_rows)
 
         for stmt in INDEXED_STATEMENTS:

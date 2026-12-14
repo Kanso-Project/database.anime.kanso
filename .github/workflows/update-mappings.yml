@@ -70,35 +70,50 @@ jobs:
         with:
           python-version: '3.12'
 
-      - name: Restore Packed API Hydration Cache
-        id: cache-pack
+      - name: Restore SQLite API Hydration Cache (Actions Cache)
+        id: cache-v2
+        uses: actions/cache/restore@v6
+        with:
+          path: .cache-pack/api_cache.db.zst
+          key: kanso-api-cache-v2-${{ github.run_id }}
+          restore-keys: |
+            kanso-api-cache-v2-
+
+      - name: Restore Durable Cache Snapshot Fallback (Release 'cache-snapshot')
+        if: hashFiles('.cache-pack/api_cache.db.zst') == ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p .cache-pack
+          if gh release download cache-snapshot -R "${{ github.repository }}" -p "api_cache.db.zst" -D .cache-pack 2>/dev/null; then
+            echo "Restored durable api_cache.db.zst from 'cache-snapshot' release."
+          else
+            echo "No durable 'cache-snapshot' release found yet."
+          fi
+
+      - name: Restore Legacy Packed Flat Cache (one-time migration fallback)
+        if: hashFiles('.cache-pack/api_cache.db.zst') == ''
         uses: actions/cache/restore@v6
         with:
           path: .cache-pack/cache.tar.zst
-          key: kanso-mappings-pack-${{ github.run_id }}
+          key: kanso-mappings-pack-migrate-${{ github.run_id }}
           restore-keys: |
             kanso-mappings-pack-
-
-      - name: Restore Legacy Flat Cache (one-time migration fallback)
-        if: hashFiles('.cache-pack/cache.tar.zst') == ''
-        uses: actions/cache/restore@v6
-        with:
-          path: .cache
-          key: kanso-mappings-cache-migrate-${{ github.run_id }}
-          restore-keys: |
-            kanso-mappings-cache-
 
       - name: Unpack API Hydration Cache
         run: |
           mkdir -p .cache .cache-pack
-          if [ -f .cache-pack/cache.tar.zst ]; then
+          if [ -f .cache-pack/api_cache.db.zst ]; then
+            zstd -d -f .cache-pack/api_cache.db.zst -o .cache/api_cache.db
+            ls -lh .cache/api_cache.db
+          elif [ -f .cache-pack/cache.tar.zst ]; then
             tar --zstd -xf .cache-pack/cache.tar.zst -C .
-            echo "Unpacked .cache-pack/cache.tar.zst ($(find .cache -maxdepth 1 -type f | wc -l) files)"
+            echo "Unpacked legacy .cache-pack/cache.tar.zst ($(find .cache -maxdepth 1 -type f | wc -l) files) for one-time SQLite migration"
           else
-            echo "Using migrated flat .cache ($(find .cache -maxdepth 1 -type f | wc -l) files)"
+            echo "Starting with fresh .cache/api_cache.db"
           fi
 
-      - name: Fetch Latest Seed Database (for monotone validation & legacy preservation)
+      - name: Fetch Latest Seed Database & Prior Manifest
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -111,6 +126,7 @@ jobs:
           else
             echo "No prior seed DB found; building cleanly from upstream datasets."
           fi
+          gh release download latest -R "${{ github.repository }}" -p "manifest.json" -D .seed 2>/dev/null || true
 
       - name: Harvest Active Per-Service Databases & Correlate anime_mappings.db
         env:
@@ -162,9 +178,15 @@ jobs:
             --simkl-budget-seconds "${SIMKL_BUDGET}" \
             --max-mal-items "${MAL_ITEMS}" \
             --mal-budget-seconds "${MAL_BUDGET}"
+          PREV_MANIFEST_FLAG=""
+          if [ -f .seed/manifest.json ]; then
+            PREV_MANIFEST_FLAG="--previous-manifest .seed/manifest.json"
+          fi
           python3 scripts/correlate_mappings.py \
             --data-dir data \
+            --cache-dir .cache \
             $SEED_FLAG \
+            $PREV_MANIFEST_FLAG \
             --output-mappings dist/anime_mappings.db \
             --output-metadata dist/anime_metadata.db \
             --report dist/correlation_report.json
@@ -191,19 +213,47 @@ jobs:
           md5sum anime_mappings.db anime_mappings.db.xz anime_metadata.db.xz manifest.json correlation_report.json > MD5SUMS.txt
           cat SHA256SUMS.txt
 
-      - name: Pack & Save API Hydration Cache (Single-File Archive)
+      - name: Pack SQLite API Hydration Cache (Single-File Archive)
         if: always()
         run: |
           mkdir -p .cache .cache-pack
-          tar --zstd -cf .cache-pack/cache.tar.zst .cache
-          ls -lh .cache-pack/cache.tar.zst
+          if [ -f .cache/api_cache.db ]; then
+            zstd -9 -f .cache/api_cache.db -o .cache-pack/api_cache.db.zst
+            ls -lh .cache/api_cache.db .cache-pack/api_cache.db.zst
+          fi
 
-      - name: Upload Packed API Hydration Cache
-        if: always()
+      - name: Upload SQLite API Hydration Cache (Actions Cache)
+        if: always() && hashFiles('.cache-pack/api_cache.db.zst') != ''
         uses: actions/cache/save@v6
         with:
-          path: .cache-pack/cache.tar.zst
-          key: kanso-mappings-pack-${{ github.run_id }}
+          path: .cache-pack/api_cache.db.zst
+          key: kanso-api-cache-v2-${{ github.run_id }}
+
+      - name: Mirror Durable Cache Snapshot Release (Weekly / Full Seed / Bootstrap)
+        if: success() && hashFiles('.cache-pack/api_cache.db.zst') != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          FULL_SEED: ${{ inputs.full_seed }}
+        run: |
+          DAY_OF_WEEK="$(date -u +%u)"
+          HAS_SNAPSHOT=0
+          if gh release view cache-snapshot -R "${{ github.repository }}" >/dev/null 2>&1; then
+            HAS_SNAPSHOT=1
+          fi
+          if [ "${HAS_SNAPSHOT}" = "0" ] || [ "${FULL_SEED}" = "true" ] || [ "${DAY_OF_WEEK}" = "7" ]; then
+            if [ "${HAS_SNAPSHOT}" = "1" ]; then
+              gh release upload cache-snapshot .cache-pack/api_cache.db.zst --clobber -R "${{ github.repository }}"
+            else
+              gh release create cache-snapshot .cache-pack/api_cache.db.zst \
+                --prerelease \
+                --title "Kanso API Cache Snapshot (Durable CI Backup)" \
+                --notes "Automated durable SQLite api_cache.db.zst backup used by GitHub Actions if ephemeral cache expires." \
+                -R "${{ github.repository }}"
+            fi
+            echo "Mirrored .cache-pack/api_cache.db.zst to rolling prerelease 'cache-snapshot'."
+          else
+            echo "Skipping weekly cache-snapshot mirror (day=${DAY_OF_WEEK}, full_seed=${FULL_SEED})."
+          fi
 
       - name: Publish Rolling 'latest' & Dated Snapshot GitHub Releases
         env:

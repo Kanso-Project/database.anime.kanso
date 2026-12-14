@@ -512,7 +512,7 @@ class TestMappingsPipeline(unittest.TestCase):
                 aliases_700 = {r["title"] for r in conn.execute("SELECT title FROM anime_aliases WHERE mal_id=700")}
                 self.assertNotIn("000", aliases_700)
                 self.assertIn("Legacy Saga Full English Title & Extra", aliases_700)
-                self.assertEqual(manifest["schema_version"], "2.8")
+                self.assertEqual(manifest["schema_version"], "2.9")
                 self.assertEqual(manifest["filler_show_count"], 3)
                 self.assertEqual(manifest["filler_range_count"], 6)
                 like_plan = " | ".join(
@@ -816,7 +816,7 @@ class TestMappingsPipeline(unittest.TestCase):
             correlate_mappings._clean_synopsis("Line 1<br><i>Italic</i> &amp; text"),
             "Line 1\nItalic & text",
         )
-        self.assertEqual(build_mappings.SCHEMA_VERSION, "2.8")
+        self.assertEqual(build_mappings.SCHEMA_VERSION, "2.9")
 
         # 2. End-to-end correlate_all_services: phantom mal_id > max_auth + 5000 pruned,
         #    is_incomplete_dub -> 'INCOMPLETE', non-movie NULL-tvdb rule pruned while MOVIE S0 kept.
@@ -926,6 +926,7 @@ class TestMappingsPipeline(unittest.TestCase):
 
     def test_trakt_tvdb_slug_backfill_and_simkl_cross_entry_guard(self):
         """Trakt TVDB lookup + unique-trakt_id slug backfill + Simkl cross-MAL guard must all work cleanly."""
+        import time
         import harvest_services
 
         with tempfile.TemporaryDirectory() as td:
@@ -992,6 +993,120 @@ class TestMappingsPipeline(unittest.TestCase):
             sk104 = skc.execute("SELECT simkl_id, imdb_id, themoviedb_id FROM simkl_entries WHERE mal_id=104").fetchone()
             skc.close()
             self.assertEqual(sk104, (52810, None, None))
+
+    def test_v29_sqlite_api_cache_migration_ttl_negative_cache_and_slim_metadata(self):
+        """SQLite ApiCache migration, ONGOING/UPCOMING TTL, Kitsu/AniList negative caches, and slim v2.9 metadata DB."""
+        import time
+        import harvest_services
+        import correlate_mappings
+        import validate_mappings
+
+        with tempfile.TemporaryDirectory() as td:
+            cache_dir = os.path.join(td, "cache")
+            data_dir = os.path.join(td, "data")
+            os.makedirs(cache_dir)
+            os.makedirs(data_dir)
+
+            # 1. Legacy flat JSON migration -> SQLite api_cache.db + status inference + stale TTL query
+            old_ts = time.time() - (10 * 86400)
+            fresh_ts = time.time() - 60
+            with open(os.path.join(cache_dir, "anilist_by_id__10.json"), "w", encoding="utf-8") as f:
+                json.dump({"fetched_at": old_ts, "data": {"id": 10, "idMal": 10, "status": "RELEASING"}}, f)
+            with open(os.path.join(cache_dir, "anilist_by_id__20.json"), "w", encoding="utf-8") as f:
+                json.dump({"fetched_at": old_ts, "data": {"id": 20, "idMal": 20, "status": "FINISHED"}}, f)
+            with open(os.path.join(cache_dir, "kitsu__77.json"), "w", encoding="utf-8") as f:
+                json.dump({"fetched_at": old_ts, "data": {"kitsu_id": 77, "attributes": {"status": "current"}, "external_mappings": {}}}, f)
+            with open(os.path.join(cache_dir, "jikan__88.json"), "w", encoding="utf-8") as f:
+                json.dump({"fetched_at": fresh_ts, "data": {"mal_id": 88, "status": "Currently Airing"}}, f)
+
+            cache = build_mappings.ApiCache(cache_dir)
+            try:
+                migrated = cache.migrate_flat_json_dir(remove_migrated=True)
+                self.assertEqual(migrated, 4)
+                self.assertFalse(os.path.exists(os.path.join(cache_dir, "anilist_by_id__10.json")))
+                self.assertEqual(cache.get_stale_keys("anilist_by_id", ("ONGOING", "UPCOMING"), 7 * 86400), ["10"])
+                self.assertEqual(cache.get_stale_keys("kitsu", ("ONGOING", "UPCOMING"), 7 * 86400), ["77"])
+                self.assertEqual(cache.get_stale_keys("jikan", ("ONGOING", "UPCOMING"), 7 * 86400), [])
+            finally:
+                cache.close()
+
+            # 2. Kitsu negative-caches dead IDs (9999) so a second harvest makes 0 HTTP requests
+            seed_db = os.path.join(td, "seed.db")
+            sc = sqlite3.connect(seed_db)
+            sc.execute("CREATE TABLE anime (mal_id INTEGER PRIMARY KEY, kitsu_id INTEGER, anilist_id INTEGER, start_date TEXT, title_english TEXT)")
+            sc.execute("INSERT INTO anime VALUES (10, 9999, 10, '2025-01-01', 'Show 10')")
+            sc.execute("INSERT INTO anime VALUES (20, NULL, 9998, '2020-01-01', 'Show 20')")
+            sc.commit()
+            sc.close()
+
+            kitsu_calls = []
+
+            def _fake_kitsu(kids):
+                kitsu_calls.append(list(kids))
+                return [], {}, True
+
+            with unittest.mock.patch.object(harvest_services, "_fetch_kitsu_20_batch", side_effect=_fake_kitsu):
+                harvest_services.harvest_kitsu_catalog(data_dir, cache_dir, seed_db, max_http_batches=10)
+                harvest_services.harvest_kitsu_catalog(data_dir, cache_dir, seed_db, max_http_batches=10)
+            self.assertEqual(kitsu_calls, [[9999]])  # Dead Kitsu ID queried once, then negatively cached!
+
+            # 3. AniList UPDATED_AT_DESC sweep + negative-caching missing id_in (9998)
+            al_id_calls = []
+            recent_calls = []
+
+            def _fake_al_recent(pages=5):
+                recent_calls.append(pages)
+                return [{
+                    "id": 10, "idMal": 10, "status": "FINISHED", "episodes": 12, "duration": 24,
+                    "format": "TV", "season": "WINTER", "seasonYear": 2025, "genres": ["Action"],
+                    "startDate": {"year": 2025, "month": 1, "day": 5},
+                    "endDate": {"year": 2025, "month": 3, "day": 28},
+                    "studios": {"nodes": [{"name": "MAPPA"}]},
+                    "title": {"romaji": "Show 10", "english": "Show Ten", "native": "ショー10"},
+                    "coverImage": {"large": "https://s4.anilist.co/10.jpg", "medium": "https://s4.anilist.co/10m.jpg"},
+                    "bannerImage": "https://s4.anilist.co/b10.jpg",
+                    "description": "Updated synopsis", "countryOfOrigin": "JP",
+                    "trailer": {"id": "yt10", "site": "youtube"},
+                    "synonyms": [], "relations": {"edges": []},
+                }], 25, True
+
+            def _fake_al_batch(chunks, var_field="id_in"):
+                al_id_calls.append((var_field, [x for c in chunks for x in c]))
+                return [], 25, True
+
+            with unittest.mock.patch.object(harvest_services, "_fetch_anilist_recent_updates_batch", side_effect=_fake_al_recent), \
+                 unittest.mock.patch.object(harvest_services, "_fetch_anilist_5page_batch", side_effect=_fake_al_batch), \
+                 unittest.mock.patch("time.sleep", return_value=None):
+                harvest_services.harvest_anilist_catalog(data_dir, cache_dir, seed_db, max_http_batches=5)
+                harvest_services.harvest_anilist_catalog(data_dir, cache_dir, seed_db, max_http_batches=5)
+
+            self.assertEqual(len(recent_calls), 2)
+            id_in_only = [ids for vf, ids in al_id_calls if vf == "id_in"]
+            self.assertEqual(id_in_only, [[9998]])  # 10 refreshed by UPDATED_AT_DESC; 9998 negatively cached!
+
+            # 4. Slim anime_metadata.db schema + deterministic content_sha256
+            out_map = os.path.join(td, "anime_mappings.db")
+            out_meta = os.path.join(td, "anime_metadata.db")
+            rep = os.path.join(td, "report.json")
+            with unittest.mock.patch.object(build_mappings, "hydrate_and_map_filler_ranges", return_value=([], 0)):
+                correlate_mappings.correlate_all_services(
+                    data_dir, seed_db, out_map, out_meta, rep, compress_xz=False, cache_dir=cache_dir
+                )
+
+            mc = sqlite3.connect(out_meta)
+            tables = {
+                r[0] for r in mc.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+                if not r[0].startswith("sqlite_")
+            }
+            mcols = {r[1] for r in mc.execute("PRAGMA table_info(anime_metadata)").fetchall()}
+            bmeta = dict(mc.execute("SELECT key, value FROM build_meta").fetchall())
+            mc.close()
+            self.assertEqual(tables, {"anime_metadata", "external_ids", "build_meta"})
+            self.assertNotIn("provenance_json", mcols)
+            self.assertEqual(len(bmeta.get("content_sha256", "")), 64)
+            # Validator accepts slim schema (ignoring high row-count thresholds in synthetic 2-row test)
+            v_errs = validate_mappings.validate_metadata_database(out_meta, min_rows=1)
+            self.assertFalse(any("dropped duplicate" in e or "provenance_json" in e or "content_sha256" in e for e in v_errs))
 
 
 if __name__ == "__main__":
