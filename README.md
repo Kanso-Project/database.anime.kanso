@@ -323,7 +323,7 @@ sequenceDiagram
     Validate-->>Cron: Validation passed (0 errors)
     Cron->>Repo: Commit changed data/*.db files & updated README metrics to main
     Cron->>GH_Rel: Upload dist/* to 'latest' & 'vYYYY.MM.DD' + mirror api_cache.db.zst to 'cache-snapshot'
-    Kodi->>GH_Rel: Poll manifest.json (content_sha256 short-circuit; daily mappings.db, weekly anime_metadata.db)
+    Kodi->>GH_Rel: Poll manifest.json (content_sha256 short-circuit, daily mappings.db, weekly anime_metadata.db)
     Kodi->>Kodi: Stream-decompress & query via read-only SQLite URI (mode=ro)
 ```
 
