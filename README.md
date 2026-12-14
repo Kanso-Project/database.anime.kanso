@@ -7,21 +7,21 @@ Automated, multi-source correlated, cryptographically verified anime cross-platf
 
 [![Update & Publish Kanso Anime Mappings DB](https://github.com/Kanso-Project/database.anime.kanso/actions/workflows/update-mappings.yml/badge.svg?branch=main)](https://github.com/Kanso-Project/database.anime.kanso/actions/workflows/update-mappings.yml)
 [![Latest Release](https://img.shields.io/github/v/release/Kanso-Project/database.anime.kanso?label=latest%20release&sort=date)](https://github.com/Kanso-Project/database.anime.kanso/releases/latest)
-[![Hermetic Unit Tests](https://img.shields.io/badge/Hermetic_Unit_Tests-passed_%2815s%29-brightgreen)](https://github.com/Kanso-Project/database.anime.kanso/actions/runs/49193104814)
-[![Build, Validate & Publish Mapping DB](https://img.shields.io/badge/Build%2C_Validate_%26_Publish_Mapping_DB-passed_%2877m_48s%29-brightgreen)](https://github.com/Kanso-Project/database.anime.kanso/actions/runs/49193104814)
-[![validate_mappings.py](https://img.shields.io/badge/validate__mappings.py-passed-brightgreen)](https://github.com/Kanso-Project/database.anime.kanso/actions/runs/49193104814)
+[![Hermetic Unit Tests](https://img.shields.io/badge/Hermetic_Unit_Tests-passed_%287s%29-brightgreen)](https://github.com/Kanso-Project/database.anime.kanso/actions/runs/49202440973)
+[![Build, Validate & Publish Mapping DB](https://img.shields.io/badge/Build%2C_Validate_%26_Publish_Mapping_DB-passed_%283m_32s%29-brightgreen)](https://github.com/Kanso-Project/database.anime.kanso/actions/runs/49202440973)
+[![validate_mappings.py](https://img.shields.io/badge/validate__mappings.py-passed-brightgreen)](https://github.com/Kanso-Project/database.anime.kanso/actions/runs/49202440973)
 [![Dependabot](https://img.shields.io/badge/Dependabot-GitHub%20Actions%20weekly-blue?logo=dependabot)](.github/dependabot.yml)
 
 ---
 
 ## Pipeline Status & Metrics
 
-**CI pipeline: `Update & Publish Kanso Anime Mappings DB`, run [`#49193104814`](https://github.com/Kanso-Project/database.anime.kanso/actions/runs/49193104814), release `v2026.12.14` (built `2026-12-14T02:56:48Z`).**
+**CI pipeline: `Update & Publish Kanso Anime Mappings DB`, run [`#49202440973`](https://github.com/Kanso-Project/database.anime.kanso/actions/runs/49202440973), release `v2026.12.14` (built `2026-12-14T03:05:01Z`).**
 
 | Job | Result | Duration |
 | :--- | :---: | :---: |
-| Hermetic Unit Tests | ✅ passed | `15s` |
-| Build, Validate & Publish Mapping DB | ✅ passed | `77m 48s` |
+| Hermetic Unit Tests | ✅ passed | `7s` |
+| Build, Validate & Publish Mapping DB | ✅ passed | `3m 32s` |
 | `validate_mappings.py` (integrity, indexes, hygiene, baseline & archives) | ✅ passed | included above |
 
 ### For End Users: what changed in `v2026.12.14` (vs `v2026.12.13`)
@@ -49,7 +49,7 @@ Automated, multi-source correlated, cryptographically verified anime cross-platf
 | `mal_catalog` | `11,542` | `14,768` | `+3,226` |
 | `mal_dubs` | `5,965` | `5,965` | `0` |
 | `simkl` | `14,238` | `14,278` | `+40` |
-| `trakt` | `13,560` | `14,202` | `+642` |
+| `trakt` | `13,560` | `14,193` | `+633` |
 | `wikidata` | `39,225` | `39,225` | `0` |
 
 **Combined output (`anime_mappings.db` + `anime_metadata.db`):**
