@@ -74,7 +74,7 @@ jobs:
         id: cache-pack
         uses: actions/cache/restore@v6
         with:
-          path: .cache-pack
+          path: .cache-pack/cache.tar.zst
           key: kanso-mappings-pack-${{ github.run_id }}
           restore-keys: |
             kanso-mappings-pack-
