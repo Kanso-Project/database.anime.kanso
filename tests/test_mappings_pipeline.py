@@ -889,6 +889,7 @@ class TestMappingsPipeline(unittest.TestCase):
             ab_conn.execute("INSERT INTO anibridge_tvdb_rules VALUES (60787, 99999, 1, 1, 'explicit', 1, 28, 1, 'anibridge_v3')")
             ab_conn.execute("CREATE TABLE anibridge_secondary_tvdb_rules (source_provider TEXT, source_id INTEGER, tvdb_id INTEGER, season INTEGER, part INTEGER, rule_type TEXT, range_start INTEGER, range_end INTEGER, ep_start INTEGER)")
             ab_conn.execute("CREATE TABLE anibridge_tmdb_rules (mal_id INTEGER, season INTEGER, part INTEGER, rule_type TEXT, range_start INTEGER, range_end INTEGER, ep_start INTEGER)")
+            ab_conn.execute("INSERT INTO anibridge_tmdb_rules VALUES (60787, 1, 1, 'explicit', 1, 28, 1)")
             ab_conn.commit()
             ab_conn.close()
 
@@ -912,8 +913,8 @@ class TestMappingsPipeline(unittest.TestCase):
             self.assertEqual(mids, {5, 60787})  # Both 168082 and 607871 pruned!
             pic_60787 = mc.execute("SELECT mal_picture FROM anime WHERE mal_id=60787").fetchone()[0]
             self.assertEqual(pic_60787, "https://s4.anilist.co/xb6.jpg")
-            rules = mc.execute("SELECT mal_id, season FROM tvdb_rules").fetchall()
-            self.assertEqual(rules, [(5, 0)])  # MOVIE S0 kept, ONA NULL-tvdb pruned!
+            rules = mc.execute("SELECT mal_id, season, source FROM tvdb_rules ORDER BY mal_id").fetchall()
+            self.assertEqual(rules, [(5, 0, "anibridge_v3"), (60787, 1, "anibridge_v3_tmdb")])  # MOVIE S0 + TMDB kept, ONA NULL-tvdb pruned!
             mc.close()
 
             md = sqlite3.connect(out_meta)

@@ -1229,14 +1229,17 @@ def correlate_all_services(
     mappings_content_sha = _compute_logical_sha256([
         ("anime", [(mid, [records[mid].get(c) for c in bm.REQUIRED_COLUMNS]) for mid in sorted(records.keys())]),
         ("rules", sorted(
-            (rl["mal_id"], rl.get("tvdb_id"), rl.get("season"), rl.get("part"), rl.get("rule_type"),
-             rl.get("range_start"), rl.get("range_end"), rl.get("ep_start"), rl.get("source"))
-            for rl in all_rules
+            [
+                (rl["mal_id"], rl.get("tvdb_id"), rl.get("season"), rl.get("part"), rl.get("rule_type"),
+                 rl.get("range_start"), rl.get("range_end"), rl.get("ep_start"), rl.get("source"))
+                for rl in all_rules
+            ],
+            key=lambda t: tuple("" if x is None else str(x) for x in t),
         )),
         ("aliases", [(mid, norm, val[0], val[1]) for (mid, norm), val in sorted(slim_aliases.items())]),
         ("franchise", [(mid, rel_mid, rtype, src) for (mid, rel_mid, rtype), src in sorted(franchise_links.items())]),
         ("schedule", [(mid, list(val)) for mid, val in sorted(schedule_ids.items())]),
-        ("filler", sorted(filler_ranges)),
+        ("filler", sorted(filler_ranges, key=lambda t: tuple("" if x is None else str(x) for x in t))),
     ])
     prev_raw_info = prev_files.get("raw") or {}
     map_built_at = (
