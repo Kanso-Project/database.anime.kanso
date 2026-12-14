@@ -24,6 +24,7 @@ import argparse
 import datetime
 import glob
 import gzip
+import hashlib
 import json
 import os
 import re
@@ -34,6 +35,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
+import zlib
 
 _SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 if _SCRIPT_DIR not in sys.path:
@@ -109,11 +111,78 @@ def _extract_genres(raw_list):
 
 
 
+_PENDING_SERVICE_DB_SWAPS = {}
+
+
+def _encode_raw_json(obj):
+    """Losslessly zlib-compress a raw API JSON payload for compact SQLite BLOB storage."""
+    raw = json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    return sqlite3.Binary(zlib.compress(raw, 6))
+
+
+def _decode_raw_json(val):
+    """Decode either zlib-compressed BLOB or legacy uncompressed TEXT raw_json."""
+    if isinstance(val, (bytes, bytearray, memoryview)):
+        return json.loads(zlib.decompress(bytes(val)).decode("utf-8"))
+    return json.loads(val)
+
+
+def _compute_service_db_content_hash(conn):
+    """Return deterministic SHA-256 of all non-service_meta tables in a per-service SQLite DB."""
+    h = hashlib.sha256()
+    tables = [
+        r[0]
+        for r in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' AND name != 'service_meta' ORDER BY name"
+        ).fetchall()
+    ]
+    for tbl in tables:
+        h.update(f"TABLE:{tbl}\n".encode("utf-8"))
+        cols = [r[1] for r in conn.execute(f'PRAGMA table_info("{tbl}")').fetchall()]
+        h.update((",".join(cols) + "\n").encode("utf-8"))
+        order_expr = ", ".join(str(i) for i in range(1, len(cols) + 1)) if cols else "rowid"
+        cur = conn.execute(f'SELECT * FROM "{tbl}" ORDER BY {order_expr}')
+        while True:
+            batch = cur.fetchmany(2000)
+            if not batch:
+                break
+            for row in batch:
+                norm_row = [
+                    v.hex() if isinstance(v, (bytes, bytearray, memoryview)) else v
+                    for v in row
+                ]
+                h.update(json.dumps(norm_row, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+                h.update(b"\n")
+    return h.hexdigest()
+
+
+def _read_existing_service_db_hash(db_path):
+    """Read stored content_sha256 from existing service DB, or compute it if absent."""
+    if not os.path.isfile(db_path):
+        return None
+    conn = None
+    try:
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+        row = conn.execute("SELECT value FROM service_meta WHERE key = 'content_sha256'").fetchone()
+        if row and row[0]:
+            return str(row[0]).strip().lower()
+        return _compute_service_db_content_hash(conn)
+    except Exception:
+        return None
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
 def _init_service_db(db_path, source_name, source_url):
     os.makedirs(os.path.dirname(os.path.abspath(db_path)), exist_ok=True)
-    if os.path.exists(db_path):
-        os.remove(db_path)
-    conn = sqlite3.connect(db_path)
+    tmp_path = f"{db_path}.tmp"
+    if os.path.exists(tmp_path):
+        os.remove(tmp_path)
+    conn = sqlite3.connect(tmp_path)
     conn.execute("PRAGMA journal_mode=OFF")
     conn.execute("PRAGMA synchronous=OFF")
     conn.execute("CREATE TABLE service_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
@@ -125,18 +194,64 @@ def _init_service_db(db_path, source_name, source_url):
             ("harvested_at_utc", _utc_now()),
         ],
     )
+    _PENDING_SERVICE_DB_SWAPS[id(conn)] = (db_path, tmp_path)
     return conn
 
 
 def _finalize_service_db(conn, row_count):
-    conn.execute(
-        "INSERT OR REPLACE INTO service_meta (key, value) VALUES ('row_count', ?)",
-        (str(row_count),),
+    swap_info = _PENDING_SERVICE_DB_SWAPS.pop(id(conn), None)
+    content_hash = _compute_service_db_content_hash(conn)
+    conn.executemany(
+        "INSERT OR REPLACE INTO service_meta (key, value) VALUES (?, ?)",
+        [
+            ("row_count", str(row_count)),
+            ("content_sha256", content_hash),
+        ],
     )
     conn.commit()
     conn.execute("ANALYZE")
     conn.execute("VACUUM")
     conn.close()
+    if swap_info is None:
+        return True
+    db_path, tmp_path = swap_info
+    existing_hash = _read_existing_service_db_hash(db_path)
+    if existing_hash and existing_hash == content_hash:
+        try:
+            os.remove(tmp_path)
+        except OSError:
+            pass
+        return False
+    os.replace(tmp_path, db_path)
+    return True
+
+
+def _run_bulk_harvester(fn, db_filename, data_dir, cache_dir):
+    """Run a bulk feed harvester with fail-safe preservation of existing committed data/*.db on outage."""
+    db_path = os.path.join(data_dir, db_filename)
+    try:
+        return fn(data_dir, cache_dir)
+    except Exception as exc:
+        if os.path.isfile(db_path):
+            conn = None
+            try:
+                conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+                ok = conn.execute("PRAGMA quick_check").fetchone()
+                if ok and str(ok[0]).lower() == "ok":
+                    print(
+                        f"[WARN] {db_filename} refresh failed ({exc}); preserving existing committed {db_filename}",
+                        flush=True,
+                    )
+                    return 0
+            except Exception:
+                pass
+            finally:
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+        raise
 
 
 def harvest_fribb(data_dir, cache_dir):
@@ -1091,7 +1206,7 @@ def harvest_anilist_catalog(data_dir, cache_dir, seed_db_path, max_http_batches=
         try:
             c = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
             for (raw_json,) in c.execute("SELECT raw_json FROM anilist_media WHERE raw_json IS NOT NULL"):
-                d = json.loads(raw_json)
+                d = _decode_raw_json(raw_json)
                 if isinstance(d, dict) and d.get("id"):
                     alid = int(d["id"])
                     media_by_alid[alid] = d
@@ -1240,8 +1355,7 @@ def harvest_anilist_catalog(data_dir, cache_dir, seed_db_path, max_http_batches=
 
 def _write_anilist_catalog_db(db_path, media_by_alid, mal_by_anilist):
     # 5. Write anime_metadata_anilist_catalog.db
-    tmp_path = f"{db_path}.tmp"
-    conn = _init_service_db(tmp_path, "AniList GraphQL API", ANILIST_GRAPHQL_URL)
+    conn = _init_service_db(db_path, "AniList GraphQL API", ANILIST_GRAPHQL_URL)
     conn.execute(
         """
         CREATE TABLE anilist_media (
@@ -1270,7 +1384,7 @@ def _write_anilist_catalog_db(db_path, media_by_alid, mal_by_anilist):
             country_of_origin TEXT,
             is_adult INTEGER,
             trailer_yt_id TEXT,
-            raw_json TEXT NOT NULL
+            raw_json BLOB NOT NULL
         )
         """
     )
@@ -1362,7 +1476,7 @@ def _write_anilist_catalog_db(db_path, media_by_alid, mal_by_anilist):
                 country_origin,
                 is_adult,
                 trailer_yt,
-                json.dumps(m, ensure_ascii=False),
+                _encode_raw_json(m),
             )
         )
 
@@ -1385,7 +1499,6 @@ def _write_anilist_catalog_db(db_path, media_by_alid, mal_by_anilist):
     conn.execute("CREATE INDEX idx_anilist_mal ON anilist_media(mal_id) WHERE mal_id IS NOT NULL")
     conn.execute("CREATE INDEX idx_anilist_rel_mal ON anilist_relations(mal_id, related_mal_id)")
     _finalize_service_db(conn, len(media_rows))
-    os.replace(tmp_path, db_path)
     print(f"[OK] anime_metadata_anilist_catalog.db: {len(media_rows):,} media rows, {len(rel_rows):,} typed relation edges", flush=True)
     return len(media_rows)
 
@@ -1429,7 +1542,7 @@ def _anizip_row_from_dict(mid, d):
         bm.parse_pos_int(d.get("episodeCount")),
         bm.parse_pos_int(d.get("specialCount")),
         json.dumps(d.get("titles") or {}, ensure_ascii=False),
-        json.dumps(d, ensure_ascii=False),
+        _encode_raw_json(d),
     )
 
 
@@ -1794,7 +1907,7 @@ def harvest_trakt_anizip_simkl_filler(
             episode_count INTEGER,
             special_count INTEGER,
             titles_json TEXT,
-            raw_json TEXT NOT NULL
+            raw_json BLOB NOT NULL
         )
         """
     )
@@ -1967,6 +2080,18 @@ def harvest_trakt_anizip_simkl_filler(
 
     filler_db = os.path.join(data_dir, "anime_metadata_filler_ranges.db")
     show_rows_map = {}
+    range_rows_map = {}
+    if os.path.isfile(filler_db):
+        try:
+            fc = sqlite3.connect(f"file:{filler_db}?mode=ro", uri=True)
+            for slug, title, max_ep, eps_json in fc.execute("SELECT slug, title, max_ep, episodes_json FROM filler_shows"):
+                if slug and eps_json:
+                    show_rows_map[str(slug)] = (str(slug), title, bm.parse_pos_int(max_ep), eps_json)
+            for mid, ep_s, ep_e, ftype in fc.execute("SELECT mal_id, ep_start, ep_end, filler_type FROM filler_ranges"):
+                range_rows_map[(int(mid), int(ep_s))] = (int(mid), int(ep_s), int(ep_e), str(ftype))
+            fc.close()
+        except Exception:
+            pass
     for ckey, d, _fts, _st in cache.iter_namespace("afl"):
         try:
             if not str(ckey).startswith("show_"):
@@ -1977,14 +2102,15 @@ def harvest_trakt_anizip_simkl_filler(
         except Exception:
             pass
     cache.close()
-    range_rows = []
     if seed_db_path and os.path.isfile(seed_db_path):
         try:
             sc = sqlite3.connect(f"file:{seed_db_path}?mode=ro", uri=True)
-            range_rows = sc.execute("SELECT mal_id, ep_start, ep_end, filler_type FROM filler_ranges").fetchall()
+            for mid, ep_s, ep_e, ftype in sc.execute("SELECT mal_id, ep_start, ep_end, filler_type FROM filler_ranges"):
+                range_rows_map.setdefault((int(mid), int(ep_s)), (int(mid), int(ep_s), int(ep_e), str(ftype)))
             sc.close()
         except Exception:
             pass
+    range_rows = sorted(range_rows_map.values())
     conn = _init_service_db(filler_db, "AnimeFillerList", "https://www.animefillerlist.com/shows")
     conn.execute(
         """
@@ -2039,8 +2165,7 @@ def _fetch_jikan_anime(mal_id):
 
 
 def _write_mal_catalog_db(db_path, mal_by_id):
-    tmp_path = f"{db_path}.tmp"
-    conn = _init_service_db(tmp_path, "MyAnimeList / Jikan v4 API", "https://api.jikan.moe/v4/anime")
+    conn = _init_service_db(db_path, "MyAnimeList / Jikan v4 API", "https://api.jikan.moe/v4/anime")
     conn.execute(
         """
         CREATE TABLE mal_media (
@@ -2063,7 +2188,7 @@ def _write_mal_catalog_db(db_path, mal_by_id):
             trailer_yt_id TEXT,
             genres_csv TEXT,
             studios_csv TEXT,
-            raw_json TEXT NOT NULL
+            raw_json BLOB NOT NULL
         )
         """
     )
@@ -2118,11 +2243,10 @@ def _write_mal_catalog_db(db_path, mal_by_id):
             yt_id,
             genres,
             studios,
-            json.dumps(d, ensure_ascii=False),
+            _encode_raw_json(d),
         ))
     conn.executemany("INSERT OR REPLACE INTO mal_media VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", rows)
     _finalize_service_db(conn, len(rows))
-    os.replace(tmp_path, db_path)
     print(f"[OK] anime_metadata_mal_catalog.db: {len(rows):,} MAL catalog records", flush=True)
     return len(rows)
 
@@ -2135,7 +2259,7 @@ def harvest_mal_catalog(data_dir, cache_dir, seed_db_path, max_items=1200, budge
         try:
             c = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
             for (raw_json,) in c.execute("SELECT raw_json FROM mal_media WHERE raw_json IS NOT NULL"):
-                d = json.loads(raw_json)
+                d = _decode_raw_json(raw_json)
                 if isinstance(d, dict) and d.get("mal_id"):
                     mal_by_id[int(d["mal_id"])] = d
             c.close()
@@ -2285,7 +2409,7 @@ def harvest_kitsu_catalog(data_dir, cache_dir, seed_db_path, max_http_batches=20
         try:
             c = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
             for (raw_json,) in c.execute("SELECT raw_json FROM kitsu_media WHERE raw_json IS NOT NULL"):
-                d = json.loads(raw_json)
+                d = _decode_raw_json(raw_json)
                 if isinstance(d, dict) and d.get("kitsu_id"):
                     kitsu_by_id[int(d["kitsu_id"])] = d
             c.close()
@@ -2367,8 +2491,7 @@ def harvest_kitsu_catalog(data_dir, cache_dir, seed_db_path, max_http_batches=20
 
 
 def _write_kitsu_catalog_db(db_path, kitsu_by_id, mal_by_kitsu):
-    tmp_path = f"{db_path}.tmp"
-    conn = _init_service_db(tmp_path, "Kitsu Edge API", "https://kitsu.app/api/edge/anime")
+    conn = _init_service_db(db_path, "Kitsu Edge API", "https://kitsu.app/api/edge/anime")
     conn.execute(
         """
         CREATE TABLE kitsu_media (
@@ -2399,7 +2522,7 @@ def _write_kitsu_catalog_db(db_path, kitsu_by_id, mal_by_kitsu):
             synopsis TEXT,
             banner_image TEXT,
             trailer_yt_id TEXT,
-            raw_json TEXT NOT NULL
+            raw_json BLOB NOT NULL
         )
         """
     )
@@ -2477,12 +2600,11 @@ def _write_kitsu_catalog_db(db_path, kitsu_by_id, mal_by_kitsu):
             synopsis,
             banner_url,
             yt_id,
-            json.dumps(obj, ensure_ascii=False),
+            _encode_raw_json(obj),
         ))
     conn.executemany("INSERT OR REPLACE INTO kitsu_media VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", rows)
     conn.execute("CREATE INDEX idx_kitsu_mal ON kitsu_media(mal_id) WHERE mal_id IS NOT NULL")
     _finalize_service_db(conn, len(rows))
-    os.replace(tmp_path, db_path)
     print(f"[OK] anime_metadata_kitsu_catalog.db: {len(rows):,} Kitsu records", flush=True)
     return len(rows)
 
@@ -2524,14 +2646,14 @@ def main():
         harvest_mal_catalog(args.data_dir, args.cache_dir, args.seed, max_items=args.max_mal_items, budget_seconds=args.mal_budget_seconds)
         return 0
     if not args.only_anilist:
-        harvest_fribb(args.data_dir, args.cache_dir)
-        harvest_arm(args.data_dir, args.cache_dir)
-        harvest_kometa(args.data_dir, args.cache_dir)
-        harvest_animelists_xml(args.data_dir, args.cache_dir)
-        harvest_anibridge_v3(args.data_dir, args.cache_dir)
-        harvest_wikidata(args.data_dir, args.cache_dir)
-        harvest_mal_dubs(args.data_dir, args.cache_dir)
-        harvest_anidb_titles(args.data_dir, args.cache_dir)
+        _run_bulk_harvester(harvest_fribb, "anime_metadata_fribb_ids.db", args.data_dir, args.cache_dir)
+        _run_bulk_harvester(harvest_arm, "anime_metadata_arm_ids.db", args.data_dir, args.cache_dir)
+        _run_bulk_harvester(harvest_kometa, "anime_metadata_kometa_ids.db", args.data_dir, args.cache_dir)
+        _run_bulk_harvester(harvest_animelists_xml, "anime_metadata_animelists_xml.db", args.data_dir, args.cache_dir)
+        _run_bulk_harvester(harvest_anibridge_v3, "anime_metadata_anibridge_mappings.db", args.data_dir, args.cache_dir)
+        _run_bulk_harvester(harvest_wikidata, "anime_metadata_wikidata_ids.db", args.data_dir, args.cache_dir)
+        _run_bulk_harvester(harvest_mal_dubs, "anime_metadata_mal_dubs.db", args.data_dir, args.cache_dir)
+        _run_bulk_harvester(harvest_anidb_titles, "anime_metadata_anidb_titles.db", args.data_dir, args.cache_dir)
         harvest_kitsu_catalog(args.data_dir, args.cache_dir, args.seed, max_http_batches=args.max_kitsu_batches)
         harvest_trakt_anizip_simkl_filler(
             args.data_dir,

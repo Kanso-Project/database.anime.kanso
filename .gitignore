@@ -1,7 +1,8 @@
 # Build artifacts & persistent CI hydration cache
 dist/
-data/
+data/*.tmp
 .cache/
+.cache-pack/
 .seed/
 __pycache__/
 *.pyc

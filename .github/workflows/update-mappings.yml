@@ -26,6 +26,11 @@ on:
         description: 'Override max MAL/Jikan catalog items (optional)'
         required: false
         default: ''
+      commit_data:
+        description: 'Force committing changed data/*.db source databases back to main'
+        type: boolean
+        required: false
+        default: false
   push:
     branches:
       - main
@@ -254,6 +259,42 @@ jobs:
           else
             echo "Skipping weekly cache-snapshot mirror (day=${DAY_OF_WEEK}, full_seed=${FULL_SEED})."
           fi
+
+      - name: Commit Changed Source Databases to main (Weekly / Full Seed / Manual)
+        if: success()
+        env:
+          FULL_SEED: ${{ inputs.full_seed }}
+          COMMIT_DATA: ${{ inputs.commit_data }}
+        run: |
+          set -euo pipefail
+          DAY_OF_WEEK="$(date -u +%u)"
+          if [ "${DAY_OF_WEEK}" != "7" ] && [ "${FULL_SEED}" != "true" ] && [ "${COMMIT_DATA}" != "true" ]; then
+            echo "Skipping weekly data/*.db commit (day=${DAY_OF_WEEK}, full_seed=${FULL_SEED}, commit_data=${COMMIT_DATA})."
+            exit 0
+          fi
+          OVERSIZED=0
+          for f in data/anime_metadata_*.db; do
+            [ -f "$f" ] || continue
+            SZ=$(stat -c%s "$f")
+            if [ "$SZ" -ge 99614720 ]; then
+              echo "ERROR: $f is ${SZ} bytes (>= 95 MiB GitHub safety cap); refusing to commit."
+              OVERSIZED=1
+            fi
+          done
+          if [ "$OVERSIZED" = "1" ]; then
+            exit 1
+          fi
+          git add data/anime_metadata_*.db
+          if git diff --cached --quiet; then
+            echo "No data/*.db content changes to commit."
+            exit 0
+          fi
+          DATE_TAG="v$(date -u +%Y.%m.%d)"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit --no-gpg-sign -m "chore(data): update per-service source databases (${DATE_TAG})"
+          git pull --rebase origin "${{ github.event.repository.default_branch }}"
+          git push origin "HEAD:${{ github.event.repository.default_branch }}"
 
       - name: Publish Rolling 'latest' & Dated Snapshot GitHub Releases
         env:

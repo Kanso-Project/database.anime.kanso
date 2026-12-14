@@ -1109,6 +1109,80 @@ class TestMappingsPipeline(unittest.TestCase):
             v_errs = validate_mappings.validate_metadata_database(out_meta, min_rows=1)
             self.assertFalse(any("dropped duplicate" in e or "provenance_json" in e or "content_sha256" in e for e in v_errs))
 
+    def test_service_db_atomic_content_hash_gating_outage_failsafe_and_filler_rehydration(self):
+        """Atomic .tmp swap skips identical rewrites, bulk outage preserves data/*.db, and filler DB rehydrates offline."""
+        import harvest_services
+
+        with tempfile.TemporaryDirectory() as td:
+            data_dir = os.path.join(td, "data")
+            cache_dir = os.path.join(td, "cache")
+            os.makedirs(data_dir)
+            os.makedirs(cache_dir)
+
+            # 1. Atomic write + content_sha256 skip when logical data is unchanged
+            db_path = os.path.join(data_dir, "anime_metadata_sample.db")
+            c1 = harvest_services._init_service_db(db_path, "Sample", "https://example.test")
+            c1.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT)")
+            c1.execute("INSERT INTO items VALUES (1, 'Alpha')")
+            changed1 = harvest_services._finalize_service_db(c1, 1)
+            self.assertTrue(changed1)
+            self.assertTrue(os.path.isfile(db_path))
+            self.assertFalse(os.path.exists(f"{db_path}.tmp"))
+            with open(db_path, "rb") as f:
+                raw_v1 = f.read()
+
+            c2 = harvest_services._init_service_db(db_path, "Sample", "https://example.test")
+            c2.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT)")
+            c2.execute("INSERT INTO items VALUES (1, 'Alpha')")
+            changed2 = harvest_services._finalize_service_db(c2, 1)
+            self.assertFalse(changed2)
+            with open(db_path, "rb") as f:
+                self.assertEqual(f.read(), raw_v1)
+
+            # Changing data replaces db_path atomically
+            c3 = harvest_services._init_service_db(db_path, "Sample", "https://example.test")
+            c3.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT)")
+            c3.execute("INSERT INTO items VALUES (1, 'Alpha'), (2, 'Beta')")
+            changed3 = harvest_services._finalize_service_db(c3, 2)
+            self.assertTrue(changed3)
+            chk = sqlite3.connect(db_path)
+            self.assertEqual(chk.execute("SELECT COUNT(*) FROM items").fetchone()[0], 2)
+            chk.close()
+
+            # 2. Bulk harvester outage preserves existing valid data/*.db
+            def _boom(_dd, _cd):
+                raise RuntimeError("upstream 503")
+
+            res = harvest_services._run_bulk_harvester(_boom, "anime_metadata_sample.db", data_dir, cache_dir)
+            self.assertEqual(res, 0)
+            self.assertTrue(os.path.isfile(db_path))
+
+            # 3. Filler DB rehydrates offline even with empty cache and no seed DB
+            filler_db = os.path.join(data_dir, "anime_metadata_filler_ranges.db")
+            fc = harvest_services._init_service_db(filler_db, "AnimeFillerList", "https://www.animefillerlist.com/shows")
+            fc.execute("CREATE TABLE filler_shows (slug TEXT PRIMARY KEY, title TEXT, max_ep INTEGER, episodes_json TEXT NOT NULL)")
+            fc.execute("CREATE TABLE filler_ranges (mal_id INTEGER NOT NULL, ep_start INTEGER NOT NULL, ep_end INTEGER NOT NULL, filler_type TEXT NOT NULL, PRIMARY KEY (mal_id, ep_start))")
+            fc.execute("INSERT INTO filler_shows VALUES ('naruto', 'Naruto', 220, '{\"1\":\"Manga Canon\"}')")
+            fc.execute("INSERT INTO filler_ranges VALUES (20, 26, 26, 'Recap')")
+            harvest_services._finalize_service_db(fc, 1)
+
+            harvest_services.harvest_trakt_anizip_simkl_filler(
+                data_dir,
+                cache_dir,
+                seed_db_path="",
+                max_anizip_items=0,
+                fetch_live_filler=False,
+                max_trakt_items=0,
+                max_simkl_items=0,
+                max_trakt_slugs=0,
+                trakt_budget_seconds=10,
+                simkl_budget_seconds=10,
+            )
+            fc2 = sqlite3.connect(filler_db)
+            self.assertEqual(fc2.execute("SELECT COUNT(*) FROM filler_shows").fetchone()[0], 1)
+            self.assertEqual(fc2.execute("SELECT mal_id, ep_start, filler_type FROM filler_ranges").fetchall(), [(20, 26, "Recap")])
+            fc2.close()
+
 
 if __name__ == "__main__":
     unittest.main()
