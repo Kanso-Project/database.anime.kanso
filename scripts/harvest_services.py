@@ -1570,7 +1570,7 @@ def harvest_trakt_anizip_simkl_filler(
             slug_reqs = 0
             rl_hits = 0
             for idx_tid, (tid, (_sc, _yr, is_mov, mids)) in enumerate(ordered_tids, start=1):
-                if time.time() >= trakt_deadline or rl_hits >= 25:
+                if time.time() >= trakt_deadline or rl_hits >= 40:
                     break
                 endpoints = ("movies", "shows") if is_mov else ("shows", "movies")
                 resolved_obj = None
@@ -1579,10 +1579,10 @@ def harvest_trakt_anizip_simkl_filler(
                     if time.time() >= trakt_deadline:
                         break
                     slug_reqs += 1
-                    raw, st, rh = bm._http_get_bytes(f"https://api.trakt.tv/{ep}/{tid}", headers=tk_hdrs, timeout=12, retries=1)
+                    raw, st, rh = bm._http_get_bytes(f"https://api.trakt.tv/{ep}/{tid}", headers=tk_hdrs, timeout=12, retries=0)
                     if st == 429:
                         rl_hits += 1
-                        if rl_hits >= 25:
+                        if rl_hits >= 40:
                             last_st = 429
                             break
                         try:

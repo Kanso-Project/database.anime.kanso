@@ -70,13 +70,33 @@ jobs:
         with:
           python-version: '3.12'
 
-      - name: Restore Persistent API Hydration Cache
-        uses: actions/cache@v6
+      - name: Restore Packed API Hydration Cache
+        id: cache-pack
+        uses: actions/cache/restore@v6
+        with:
+          path: .cache-pack
+          key: kanso-mappings-pack-${{ github.run_id }}
+          restore-keys: |
+            kanso-mappings-pack-
+
+      - name: Restore Legacy Flat Cache (one-time migration fallback)
+        if: hashFiles('.cache-pack/cache.tar.zst') == ''
+        uses: actions/cache/restore@v6
         with:
           path: .cache
-          key: kanso-mappings-cache-${{ github.run_id }}
+          key: kanso-mappings-cache-migrate-${{ github.run_id }}
           restore-keys: |
             kanso-mappings-cache-
+
+      - name: Unpack API Hydration Cache
+        run: |
+          mkdir -p .cache .cache-pack
+          if [ -f .cache-pack/cache.tar.zst ]; then
+            tar --zstd -xf .cache-pack/cache.tar.zst -C .
+            echo "Unpacked .cache-pack/cache.tar.zst ($(find .cache -maxdepth 1 -type f | wc -l) files)"
+          else
+            echo "Using migrated flat .cache ($(find .cache -maxdepth 1 -type f | wc -l) files)"
+          fi
 
       - name: Fetch Latest Seed Database (for monotone validation & legacy preservation)
         env:
@@ -122,7 +142,7 @@ jobs:
             ANIZIP_ITEMS=6000
             TRAKT_ITEMS="${IN_MAX_TRAKT:-300}"
             TRAKT_SLUGS=500
-            TRAKT_BUDGET="${IN_TRAKT_BUDGET:-180}"
+            TRAKT_BUDGET="${IN_TRAKT_BUDGET:-360}"
             SIMKL_ITEMS=300
             SIMKL_BUDGET="${IN_SIMKL_BUDGET:-120}"
             MAL_ITEMS="${IN_MAX_MAL:-1200}"
@@ -170,6 +190,20 @@ jobs:
           sha256sum anime_mappings.db anime_mappings.db.xz anime_metadata.db.xz manifest.json correlation_report.json > SHA256SUMS.txt
           md5sum anime_mappings.db anime_mappings.db.xz anime_metadata.db.xz manifest.json correlation_report.json > MD5SUMS.txt
           cat SHA256SUMS.txt
+
+      - name: Pack & Save API Hydration Cache (Single-File Archive)
+        if: always()
+        run: |
+          mkdir -p .cache .cache-pack
+          tar --zstd -cf .cache-pack/cache.tar.zst .cache
+          ls -lh .cache-pack/cache.tar.zst
+
+      - name: Upload Packed API Hydration Cache
+        if: always()
+        uses: actions/cache/save@v6
+        with:
+          path: .cache-pack/cache.tar.zst
+          key: kanso-mappings-pack-${{ github.run_id }}
 
       - name: Publish Rolling 'latest' & Dated Snapshot GitHub Releases
         env:
