@@ -7,63 +7,63 @@ Automated, multi-source correlated, cryptographically verified anime cross-platf
 
 [![Update & Publish Kanso Anime Mappings DB](https://github.com/Kanso-Project/database.anime.kanso/actions/workflows/update-mappings.yml/badge.svg?branch=main)](https://github.com/Kanso-Project/database.anime.kanso/actions/workflows/update-mappings.yml)
 [![Latest Release](https://img.shields.io/github/v/release/Kanso-Project/database.anime.kanso?label=latest%20release&sort=date)](https://github.com/Kanso-Project/database.anime.kanso/releases/latest)
-[![Hermetic Unit Tests](https://img.shields.io/badge/Hermetic_Unit_Tests-passed_%2823s%29-brightgreen)](https://github.com/Kanso-Project/database.anime.kanso/actions/runs/49425380675)
-[![Build, Validate & Publish Mapping DB](https://img.shields.io/badge/Build%2C_Validate_%26_Publish_Mapping_DB-passed_%2810m_32s%29-brightgreen)](https://github.com/Kanso-Project/database.anime.kanso/actions/runs/49425380675)
-[![validate_mappings.py](https://img.shields.io/badge/validate__mappings.py-passed-brightgreen)](https://github.com/Kanso-Project/database.anime.kanso/actions/runs/49425380675)
+[![Hermetic Unit Tests](https://img.shields.io/badge/Hermetic_Unit_Tests-passed_%2823s%29-brightgreen)](https://github.com/Kanso-Project/database.anime.kanso/actions/runs/49695822698)
+[![Build, Validate & Publish Mapping DB](https://img.shields.io/badge/Build%2C_Validate_%26_Publish_Mapping_DB-passed_%2810m_59s%29-brightgreen)](https://github.com/Kanso-Project/database.anime.kanso/actions/runs/49695822698)
+[![validate_mappings.py](https://img.shields.io/badge/validate__mappings.py-passed-brightgreen)](https://github.com/Kanso-Project/database.anime.kanso/actions/runs/49695822698)
 [![Dependabot](https://img.shields.io/badge/Dependabot-GitHub%20Actions%20weekly-blue?logo=dependabot)](.github/dependabot.yml)
 
 ---
 
 ## Pipeline Status & Metrics
 
-**CI pipeline: `Update & Publish Kanso Anime Mappings DB`, run [`#49425380675`](https://github.com/Kanso-Project/database.anime.kanso/actions/runs/49425380675), release `v2026.12.15` (built `2026-12-15T00:13:29Z`).**
+**CI pipeline: `Update & Publish Kanso Anime Mappings DB`, run [`#49695822698`](https://github.com/Kanso-Project/database.anime.kanso/actions/runs/49695822698), release `v2026.12.16` (built `2026-12-16T01:57:54Z`).**
 
 | Job | Result | Duration |
 | :--- | :---: | :---: |
 | Hermetic Unit Tests | ✅ passed | `23s` |
-| Build, Validate & Publish Mapping DB | ✅ passed | `10m 32s` |
+| Build, Validate & Publish Mapping DB | ✅ passed | `10m 59s` |
 | `validate_mappings.py` (integrity, indexes, hygiene, baseline & archives) | ✅ passed | included above |
 
-### For End Users: what changed in `v2026.12.15` (vs `v2026.12.14`)
+### For End Users: what changed in `v2026.12.16` (vs `v2026.12.15`)
 
-- Title count unchanged at **32,324**.
-- **More complete lookups** (cross-site links, titles, studios, genres): Trakt slugs `+120`, TMDB IDs `+46`, IMDb IDs `+22`, TVDB IDs `+12`, English titles `+6`, Trakt IDs `+4`, TVDB season mappings `+1`, TVDB part mappings `+1`.
-- **Search and navigation:** title aliases `+3`.
-- Nothing was removed or downgraded versus the previous snapshot.
+- **3 new titles added** (`32,324` → `32,327`).
+- **More complete lookups** (cross-site links, titles, studios, genres): Trakt slugs `+111`, TMDB IDs `+49`, IMDb IDs `+30`, Kitsu IDs `+6`, AniDB IDs `+4`, AniList IDs `+3`, posters `+3`, airing statuses `+3`, English titles `+3`, genre lists `+3`, studio lists `+3`, Simkl IDs `+2`, runtimes `+2`, release years `+2`, episode counts `+2`, start dates `+2`, TVDB IDs `+1`.
+- ⚠️ **Coverage decreases:** Trakt IDs `-3`.
+- **Search and navigation:** title aliases `+15`, prequel/sequel links `+8`, schedule IDs `-16`.
 
-### For Curious Developers: pipeline metrics (`v2026.12.14` → `v2026.12.15`)
+### For Curious Developers: pipeline metrics (`v2026.12.15` → `v2026.12.16`)
 
 **Upstream collection (per-service Tier 1 databases):**
 
 | Service DB | Previous | Current | Delta |
 | :--- | ---: | ---: | ---: |
-| `anibridge_v3` | `21,640` | `21,639` | `-1` |
-| `anidb_titles` | `17,169` | `17,169` | `0` |
-| `anilist_catalog` | `22,750` | `22,750` | `0` |
+| `anibridge_v3` | `21,639` | `21,642` | `+3` |
+| `anidb_titles` | `17,169` | `17,170` | `+1` |
+| `anilist_catalog` | `22,750` | `22,759` | `+9` |
 | `animelists_xml` | `10,797` | `10,797` | `0` |
 | `anizip` | `23,167` | `23,167` | `0` |
 | `arm` | `37,487` | `37,487` | `0` |
-| `fribb` | `40,011` | `40,011` | `0` |
-| `kitsu_catalog` | `22,500` | `22,500` | `0` |
+| `fribb` | `40,011` | `40,072` | `+61` |
+| `kitsu_catalog` | `22,500` | `22,505` | `+5` |
 | `kometa` | `17,153` | `17,153` | `0` |
 | `mal_catalog` | `14,768` | `14,768` | `0` |
 | `mal_dubs` | `5,965` | `5,965` | `0` |
 | `simkl` | `14,278` | `14,278` | `0` |
-| `trakt` | `14,383` | `14,387` | `+4` |
-| `wikidata` | `39,385` | `39,425` | `+40` |
+| `trakt` | `14,387` | `14,389` | `+2` |
+| `wikidata` | `39,425` | `39,445` | `+20` |
 
 **Combined output (`anime_mappings.db` + `anime_metadata.db`):**
 
 | Metric | Previous | Current | Delta |
 | :--- | ---: | ---: | ---: |
-| `total_rows` (Total rows) | `32,324` | `32,324` | `0` |
-| `alias_count` (Aliases) | `60,887` | `60,890` | `+3` |
-| `franchise_link_count` (Franchise links) | `24,892` | `24,892` | `0` |
-| `schedule_id_count` (Schedule IDs) | `27,169` | `27,169` | `0` |
-| `rule_count` (TVDB / cour rules) | `11,665` | `11,665` | `0` |
+| `total_rows` (Total rows) | `32,324` | `32,327` | `+3` |
+| `alias_count` (Aliases) | `60,890` | `60,905` | `+15` |
+| `franchise_link_count` (Franchise links) | `24,892` | `24,900` | `+8` |
+| `schedule_id_count` (Schedule IDs) | `27,169` | `27,153` | `-16` |
+| `rule_count` (TVDB / cour rules) | `11,665` | `11,664` | `-1` |
 | `filler_range_count` (Filler ranges) | `1,327` | `1,327` | `0` |
 
-**Coverage changes:** `trakt_slug` `+120`, `themoviedb_id` `+46`, `imdb_id` `+22`, `thetvdb_id` `+12`, `title_english` `+6`, `trakt_id` `+4`, `thetvdb_part` `+1`, `thetvdb_season` `+1`.
+**Coverage changes:** `trakt_slug` `+111`, `themoviedb_id` `+49`, `imdb_id` `+30`, `kitsu_id` `+6`, `anidb_id` `+4`, `anilist_id` `+3`, `anime_media_type` `+3`, `genres` `+3`, `global_media_type` `+3`, `mal_id` `+3`, `mal_picture` `+3`, `mal_title` `+3`, `status` `+3`, `studios` `+3`, `title_english` `+3`, `anime_media_episodes` `+2`, `duration` `+2`, `episodes` `+2`, `global_media_episodes` `+2`, `simkl_id` `+2`, `start_date` `+2`, `year` `+2`, `thetvdb_id` `+1`, `trakt_id` `-3`.
 
 Full per-build numbers are published with every release in `manifest.json` and `correlation_report.json`.
 <!-- PIPELINE-METRICS:END -->
