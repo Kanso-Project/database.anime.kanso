@@ -10,3 +10,6 @@ __pycache__/
 *.candidate.db
 *.tmp
 .pytest_cache/
+AGENTS.local.md
+.env.local
+.gemini/

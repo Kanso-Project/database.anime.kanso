@@ -1,11 +1,27 @@
-# database.anime.kanso Project Rules & Architectural Invariants
+# `database.anime.kanso` Project Rules & Architectural Invariants
 
-## 1. Primary Purpose & Logic Integration with `plugin.video.kanso`
+> **Master Rules:** Follow [`../development.kanso/AGENTS.md`](../development.kanso/AGENTS.md) ([GitHub](https://github.com/Kanso-Project/development.kanso/blob/main/AGENTS.md)). Place optional machine-local notes in gitignored `AGENTS.local.md`.
+
+## 0. Verification Commands
+
+```bash
+python3 -W default -m unittest discover -s tests -p "test_*.py" -v
+python3 scripts/validate_mappings.py \
+  --db dist/anime_mappings.db \
+  --metadata-db dist/anime_metadata.db \
+  --baseline .seed/anime_mappings.db \
+  --xz dist/anime_mappings.db.xz \
+  --manifest dist/manifest.json \
+  --min-rows 30000 \
+  --require-canonical-spots
+```
+
+## 1. Primary Purpose & Logic Integration with `service.kanso` / `plugin.video.kanso`
 - **Primary Purpose**:
-  - `database.anime.kanso` is the offline, zero-latency cross-platform service-interconnect, seasonal/episode routing, and metadata correlation engine for ``Kanso-Project/plugin.video.kanso/`.
-  - Its primary artifact (`dist/anime_mappings.db.xz`) is synced into `plugin.video.kanso` as `control.mappingDB` (`resources/data/mappings.db`), and its correlated metadata artifact (`dist/anime_metadata.db.xz`) maps to `control.metadataDB` (`resources/data/anime_metadata.db`), eliminating runtime network round-trips across 12+ external anime and media APIs (`MAL`, `AniList`, `Kitsu`, `AniDB`, `Simkl`, `TVDB`, `TMDB`, `IMDb`, `Trakt`, `MAL-Dubs`, `Syobocal`, `Annict`, `AnimeFillerList`) during Kodi directory rendering, source scraping, playback initialization, skip-time resolution, and watchlist scrobbling on low-RAM streaming devices.
+  - `database.anime.kanso` is the offline, zero-latency cross-platform service-interconnect, seasonal/episode routing, and metadata correlation engine for `plugin.video.kanso`, `service.kanso`, `context.kanso`, and `metadata.anime.kanso`.
+  - Its primary artifact (`dist/anime_mappings.db.xz`) is synced as `control.mappingDB` (`resources/data/mappings.db`), and its slim `v2.9` metadata companion (`dist/anime_metadata.db.xz`) maps to `control.metadataDB` (`resources/data/anime_metadata.db`), eliminating runtime network round-trips across 15 active upstream anime/media sources during Kodi directory rendering, source scraping, playback initialization, skip-time resolution, and watchlist scrobbling on low-RAM streaming devices.
 - **Distribution, Manifest Polling & Read-Only SQLite URI Contract**:
-  - `plugin.video.kanso` (`service.py` and `routes/tools.py`) polls `https://github.com/Kanso-Project/database.anime.kanso/releases/download/latest/manifest.json` (`sha256`, `generated_at_utc`, `schema_version`), downloads `anime_mappings.db.xz` (and optionally `anime_metadata.db.xz`), verifies the SHA-256 digest, and atomically decompresses to `control.mappingDB` / `control.metadataDB`.
+  - `service.kanso` (background `kanso_service.sync` daemon) and `plugin.video.kanso` (`resources/lib/routes/tools_db.py`) poll `https://github.com/Kanso-Project/database.anime.kanso/releases/download/latest/manifest.json` (`sha256`, `content_sha256`, `generated_at_utc`, `schema_version`), download `anime_mappings.db.xz` (daily) and `anime_metadata.db.xz` (weekly or on `content_sha256` change), verify SHA-256 digests, and atomically decompress to `control.mappingDB` / `control.metadataDB`. `metadata.anime.kanso` consumes the shared `mappings.db` read-only for local title/ID resolution.
   - All runtime queries in `plugin.video.kanso` (`resources/lib/ui/database.py`) open `control.mappingDB` and `control.metadataDB` strictly in read-only URI mode (`file:...db?mode=ro` via `SQL(path, is_readonly=True)` with isolated `:ro` connection cache keys). Therefore, all published SQLite databases must be finalized with `PRAGMA journal_mode = DELETE`, `ANALYZE`, and `VACUUM` so read-only URI readers never require `-wal`/`-shm` sidecars or trigger table scans.
 - **`plugin.video.kanso` Subsystem Consumers & Schema Contracts**:
   1. **Cross-Platform ID Interconnect (`database.get_mappings(anime_id, send_id)`, `get_mal_ids()`, `resolve_mappings_with_fallback()`)**:
@@ -58,10 +74,13 @@
   - Preserve raw service schemas, localized titles, external ID mappings, episode range descriptors, and `service_meta` harvest timestamps so cross-service disagreements can be audited without re-querying remote APIs.
 - **Tier 2 — Authority-Weighted Cross-Service Correlation (`scripts/correlate_mappings.py`)**:
   - Correlate all 15 per-service databases using `_pick_consensus()` authority weights and emit `dist/correlation_report.json` recording per-service row counts, consensus matches, and resolved conflicts.
-- **Tier 3 — Separated Interconnect vs. Metadata Databases (`dist/`)**:
-  - `dist/anime_mappings.db` (+ `.xz`): Lean service-interconnect and seasonal/episode routing database consumed by `plugin.video.kanso`. Focus on cross-platform primary IDs, `thetvdb_season`, `thetvdb_part`, `anime_media_type`, `global_media_type`, `anime_media_episodes`, `global_media_episodes`, `tvdb_rules`, `franchise_links`, and `schedule_ids`. Keep volatile metadata minimal.
-  - `dist/anime_metadata.db` (+ `.xz`): Comprehensive correlated metadata database (`anime_metadata` with per-field `provenance_json`, `title_native`, `end_date`, `synopsis`, `age_rating`, `banner_image`, `trailer_yt_id`, `dub_status`, `external_ids`, `metadata_fts` FTS5, full `anime_aliases`, and `filler_ranges`) for rich metadata consumption alongside `anime_mappings.db`.
-- **Git Binary Exclusion Invariant**: Never commit binary SQLite databases or cache blobs (`data/`, `dist/`, `.cache/`, `.seed/`, `*.db`, `*.xz`) into Git history. Publish built artifacts exclusively via GitHub Releases (`latest` and dated `vYYYY.MM.DD` tags).
+- **Tier 3 — Separated Interconnect vs. Slim `v2.9` Metadata Databases (`dist/`)**:
+  - `dist/anime_mappings.db` (+ `.xz`): Lean service-interconnect and seasonal/episode routing database (`anime`, `tvdb_rules`, `anime_aliases`, `franchise_links`, `schedule_ids`, `filler_ranges`, `anime_fts`, `build_meta` with `content_sha256`). Keep volatile metadata minimal.
+  - `dist/anime_metadata.db` (+ `.xz`, slim `v2.9`): Correlated metadata companion containing **only** `anime_metadata` (`title_native`, `end_date`, `synopsis`, `age_rating`, `banner_image`, `trailer_yt_id`, `country_of_origin`, `dub_status`, etc.), `external_ids` (18 service IDs), and `build_meta` (with `content_sha256`). Duplicated tables (`anime_aliases`, `franchise_links`, `filler_ranges`, `metadata_fts`) and `provenance_json` are intentionally retired to cut flash writes and archive size by >50%.
+- **Committed Baselines, Exclusion & Packfile Hygiene Policy**:
+  - **Committed Tier-1 Baselines (`data/*.db`):** The 15 per-service Tier-1 databases in `data/` are committed directly to `main` as a permanent cumulative offline baseline. Atomic `.tmp` writes with deterministic `content_sha256` gating ensure unchanged databases remain byte-identical so CI only commits modified `data/*.db` files.
+  - **Excluded Build/Cache Artifacts:** **Don't** commit `dist/`, `.cache/`, `.cache-pack/`, `.seed/`, `*.xz`, `*.tmp`, or `*.candidate.db` into Git history. Publish Tier-3 outputs exclusively via GitHub Releases (`latest` and dated `vYYYY.MM.DD` tags).
+  - **Cache Offloading & Periodic Packfile Compaction:** Store the single-file SQLite HTTP hydration cache (`api_cache.db.zst`) outside Git history in Actions Cache + the durable `cache-snapshot` prerelease. When Git packfile growth accumulates from historical `data/*.db` deltas, schedule periodic history compaction / orphan-baseline squashing while keeping `data/*.db` baselines and published GitHub Releases intact.
 
 ## 4. Full Historical & Current Catalog Completeness
 - **No Historical Era Starvation (`mal_id < 55000`)**: Never hard-exclude pre-2023 or finished historical anime (`mal_id < 55000`) from API hydration or correlation. Use tiered priority queues (airing/recent missing IDs first, followed by historical catalog entries missing IDs, dates, or titles) so 100% of past and present anime are populated.
@@ -82,11 +101,11 @@
 ## 6. Verification, Testing & Release Invariants
 - **Pre-Release Verification Gate**: Always run both hermetic unit tests and the strict SQLite validator before publishing or pushing pipeline changes:
   1. `python3 -W default -m unittest discover -s tests -p "test_*.py" -v`
-  2. `python3 scripts/validate_mappings.py --db dist/anime_mappings.db --baseline .seed/anime_mappings_original.db --xz dist/anime_mappings.db.xz --manifest dist/manifest.json --min-rows 30000 --require-canonical-spots`
+  2. `python3 scripts/validate_mappings.py --db dist/anime_mappings.db --metadata-db dist/anime_metadata.db --baseline .seed/anime_mappings.db --xz dist/anime_mappings.db.xz --manifest dist/manifest.json --min-rows 30000 --require-canonical-spots`
 - **Index & Query-Plan Invariant**: Every hot lookup column (`mal_id`, `anilist_id`, `kitsu_id`, `anidb_id`, `simkl_id`, `thetvdb_id`, `themoviedb_id`, `imdb_id`, `trakt_id`, `mal_dub_id`, `mal_title LIKE 'Prefix%'`, seasonal composite browse, TVDB sibling ordering, `anime_fts`, `anime_aliases`, `franchise_links`, `filler_ranges`) must resolve via an index `SEARCH` with zero full-table `SCAN` or `TEMP B-TREE` sort in `EXPLAIN QUERY PLAN`, followed by `ANALYZE` and `VACUUM` for read-only URI (`file:...db?mode=ro`) consumers.
-- **Git Commit Invariant**: All automated Git commits must specify `--no-gpg-sign` (`git commit --no-gpg-sign -m "..."`).
+- **Git Commit Signing**: Use standard signed or unsigned commits per your local Git config; automated agent environments without GPG access should pass `--no-gpg-sign`.
 - **No Collected-but-Dropped Columns**: Every Tier-1 column carrying an external ID or user-visible metadata must be consumed into `dist/anime_mappings.db` or `dist/anime_metadata.db`; assert non-zero coverage in `correlation_report.json`.
 - **Placeholder-Count Sync**: When altering a Tier-1 `CREATE TABLE`, update the matching `INSERT ... VALUES (?,...)` arity in the same edit and smoke-run the harvester.
 - **Read-Before-Rebuild**: Incremental harvesters (`anizip`, `trakt`, `simkl`, `mal_catalog`, `filler`) load prior rows before `_init_service_db()`, which deletes the file.
-- **MAL Catalog Endpoint Order**: Tenrai (`https://api.tenrai.org/v1/anime/{id}`) first, Jikan v4 fallback (Jikan times out from the dev host); checkpoint every 100 rows.
-- **Test Runner & Workflow**: `pytest` is unavailable; use `python3 -W default -m unittest discover -s tests -p "test_*.py" -v`. Publish with `gh workflow run update-mappings.yml -R Kanso-Project/database.anime.kanso --ref main`.
+- **MAL Catalog Endpoint Order**: Tenrai (`https://api.tenrai.org/v1/anime/{id}`) first, Jikan v4 fallback; checkpoint every 100 rows.
+- **Test Runner & Workflow**: Run `python3 -W default -m unittest discover -s tests -p "test_*.py" -v`. Publish with `gh workflow run update-mappings.yml -R Kanso-Project/database.anime.kanso --ref main`.

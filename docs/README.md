@@ -1,7 +1,9 @@
 # `database.anime.kanso` Documentation
 
-Automated multi-source SQLite anime ID mapping & metadata pipeline (`v1.0.0`).
+Automated multi-source SQLite anime ID mapping & slim `v2.9` metadata pipeline.
 
-- **Pipeline:** `scripts/harvest_services.py` (14 active sources) -> `scripts/correlate_mappings.py` -> `scripts/validate_mappings.py` -> `dist/{anime_mappings.db,anime_mappings.db.xz,anime_metadata.db.xz,manifest.json,correlation_report.json}`.
-- **Consumers:** `service.kanso` (daily sync from GitHub Releases `latest` tag -> read-only `mappings.db` + `anime_metadata.db`), `metadata.anime.kanso`, and `plugin.video.kanso`.
-- **Automation:** Daily `06:00 UTC` workflow (`.github/workflows/update-mappings.yml`) + live README metrics renderer (`scripts/render_readme_metrics.py`).
+- **Pipeline:** `scripts/harvest_services.py` (15 active sources -> committed `data/*.db` baselines with `content_sha256` gating) -> `scripts/correlate_mappings.py` -> `scripts/validate_mappings.py` -> `dist/{anime_mappings.db,anime_mappings.db.xz,anime_metadata.db.xz,manifest.json,correlation_report.json}`.
+- **Slim `v2.9` Metadata Companion:** `anime_metadata.db` stores `anime_metadata`, `external_ids`, and `build_meta` (`content_sha256`) without duplicating tables already in `anime_mappings.db`.
+- **Consumers:** `service.kanso` (`kanso_service.sync` daily/weekly sync from GitHub Releases `latest` tag), `plugin.video.kanso` (`routes/tools_db.py`), `context.kanso`, and `metadata.anime.kanso`.
+- **Automation:** Daily `06:00 UTC` workflow (`.github/workflows/update-mappings.yml`), `cache-snapshot` prerelease (`api_cache.db.zst`), and live README metrics renderer (`scripts/render_readme_metrics.py`).
+- **Master Standards:** [`../AGENTS.md`](../AGENTS.md) and [`Kanso-Project/development.kanso`](https://github.com/Kanso-Project/development.kanso).
