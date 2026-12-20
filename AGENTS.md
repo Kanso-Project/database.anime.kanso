@@ -1,6 +1,10 @@
 # `database.anime.kanso` Project Rules & Architectural Invariants
 
-> **Master Rules:** Follow [`../development.kanso/AGENTS.md`](../development.kanso/AGENTS.md) ([GitHub](https://github.com/Kanso-Project/development.kanso/blob/main/AGENTS.md)). Place optional machine-local notes in gitignored `AGENTS.local.md`.
+> **Master Rules:** Follow `development.kanso/AGENTS.md` ([GitHub](https://github.com/Kanso-Project/development.kanso/blob/main/AGENTS.md)). Place optional machine-local notes in gitignored `AGENTS.local.md`.
+
+> **Pointer-Extracted Rule Docs (binding as if inline — read the matching doc before working in that domain):**
+> - [docs/AGENTS_CONSUMERS_AND_SCHEMA.md](docs/AGENTS_CONSUMERS_AND_SCHEMA.md) — consumer contracts for `plugin.video.kanso`, `service.kanso`, `context.kanso`, `metadata.anime.kanso` (7 subsystem schema contracts) and the three-tier database/provenance/packfile architecture.
+> - [docs/AGENTS_UPSTREAM_SOURCES.md](docs/AGENTS_UPSTREAM_SOURCES.md) — active-only upstream vetting protocol, 15 approved sources, permanently retired sources.
 
 ## 0. Verification Commands
 
@@ -16,71 +20,21 @@ python3 scripts/validate_mappings.py \
   --require-canonical-spots
 ```
 
-## 1. Primary Purpose & Logic Integration with `service.kanso` / `plugin.video.kanso`
-- **Primary Purpose**:
-  - `database.anime.kanso` is the offline, zero-latency cross-platform service-interconnect, seasonal/episode routing, and metadata correlation engine for `plugin.video.kanso`, `service.kanso`, `context.kanso`, and `metadata.anime.kanso`.
-  - Its primary artifact (`dist/anime_mappings.db.xz`) is synced as `control.mappingDB` (`resources/data/mappings.db`), and its slim `v2.9` metadata companion (`dist/anime_metadata.db.xz`) maps to `control.metadataDB` (`resources/data/anime_metadata.db`), eliminating runtime network round-trips across 15 active upstream anime/media sources during Kodi directory rendering, source scraping, playback initialization, skip-time resolution, and watchlist scrobbling on low-RAM streaming devices.
-- **Distribution, Manifest Polling & Read-Only SQLite URI Contract**:
-  - `service.kanso` (background `kanso_service.sync` daemon) and `plugin.video.kanso` (`resources/lib/routes/tools_db.py`) poll `https://github.com/Kanso-Project/database.anime.kanso/releases/download/latest/manifest.json` (`sha256`, `content_sha256`, `generated_at_utc`, `schema_version`), download `anime_mappings.db.xz` (daily) and `anime_metadata.db.xz` (weekly or on `content_sha256` change), verify SHA-256 digests, and atomically decompress to `control.mappingDB` / `control.metadataDB`. `metadata.anime.kanso` consumes the shared `mappings.db` read-only for local title/ID resolution.
-  - All runtime queries in `plugin.video.kanso` (`resources/lib/ui/database.py`) open `control.mappingDB` and `control.metadataDB` strictly in read-only URI mode (`file:...db?mode=ro` via `SQL(path, is_readonly=True)` with isolated `:ro` connection cache keys). Therefore, all published SQLite databases must be finalized with `PRAGMA journal_mode = DELETE`, `ANALYZE`, and `VACUUM` so read-only URI readers never require `-wal`/`-shm` sidecars or trigger table scans.
-- **`plugin.video.kanso` Subsystem Consumers & Schema Contracts**:
-  1. **Cross-Platform ID Interconnect (`database.get_mappings(anime_id, send_id)`, `get_mal_ids()`, `resolve_mappings_with_fallback()`)**:
-     - Translates any primary ID (`mal_id`, `anilist_id`, `kitsu_id`, `anidb_id`, `simkl_id`, `thetvdb_id`, `themoviedb_id`, `imdb_id`, `trakt_id`, `mal_dub_id`) across `AniListBrowser.py`, `MalBrowser.py`, `KansoBrowser`, `MetaBrowser.py`, `WatchlistFlavor/*` (`AniList`, `MAL`, `Simkl`, `Kitsu`, `Trakt`), `indexers/simkl.py`, `indexers/tmdb.py`, `indexers/tvdb.py`, `indexers/fanart.py`, and `subtitles/meta.py`.
-     - Multi-cour siblings sharing an external ID (`anidb_id`, `simkl_id`, `anilist_id`, `kitsu_id`) rely on composite `(col, mal_id)` indexes so `ORDER BY mal_id ASC LIMIT 1` deterministically resolves the primary entry first.
-  2. **Bidirectional Seasonal & Split-Cour Episode Routing (`tvdb_rules`, `thetvdb_season`, `thetvdb_part`, `anime_media_episodes`, `global_media_episodes`)**:
-     - **Forward (`MAL Episode E -> TVDB/Trakt Season S, Episode T`)**: `resources/lib/ui/player.py:resolve_trakt_season_episode()` and `database.py:get_episode_offset_from_mappings()` query `tvdb_rules` (`WHERE mal_id=? ORDER BY season, range_start`) to translate canonical MAL episode numbers into TVDB/TMDB/Trakt `(season, episode)` coordinates for 1-to-1 seasons (`range_start == ep_start`), split-cour Part 2 seasons (`range_start > ep_start`), and multi-season long-running single MAL IDs (`ep_start > range_start`, e.g. *One Piece* `mal_id=21`).
-     - **Reverse (`TMDBHelper / External S, E -> MAL ID & Episode E`)**: `resources/lib/routes/playback.py` queries `tvdb_rules` (`WHERE season=? AND range_start <= ? <= range_end`) to map external `S{season}E{episode}` playback requests back to `(mal_id, ep_start + episode - range_start)`.
-     - **Part & Cour Filtering**: `resources/lib/ui/divide_flavors.py` and `resources/lib/ui/part_filter.py` consume `thetvdb_id`, `thetvdb_season`, `thetvdb_part`, `anime_media_episodes`, and `global_media_episodes` to disambiguate multi-part seasons and filter multi-season torrent packs.
-  3. **Trakt Scrobbling & Media-Kind Namespace Routing (`player.py:build_trakt_ids()`, `WatchlistFlavor/trakt.py`)**:
-     - Populates `script.trakt.ids` window property and Trakt scrobble/watchlist payloads directly from `trakt_id`, `trakt_slug`, `imdb_id`, `themoviedb_id`, `thetvdb_id`, and `global_media_type` (`'movie'` vs `'show'`). Requires `global_media_type` to be 100% populated and `(global_media_type, trakt_id)` to be free of disjoint IMDb/TMDB collisions.
-  4. **Scraper Title Isolation, Candidate Scoring & Dub Gating (`BrowserBase.py`, `source_utils.py`, `pages/*`)**:
-     - `database.get_mapping_aliases(mal_id)` queries `control.metadataDB` / `control.mappingDB` (`anime.mal_title`, `anime.title_english`, and `anime_aliases`) to supply multi-language synonyms to `source_utils.isolate_show_title()`, `score_title_candidate()`, and `expand_sequel_season_aliases()`.
-     - `anime.mal_dub_id` drives English Dub / Dual-Audio badge rendering in `divide_flavors.py` and dub scraper eligibility across `nyaa.py`, `animetosho.py`, `anikoto.py`, `watchnixtoons2.py`, `bitsearch.py`, and `piratebay.py`.
-  5. **Franchise Graph, Series Profile & SmartPlay Sequel Resolution (`franchise_links`)**:
-     - `database.get_franchise_entries(mal_id)`, `get_franchise_chain(mal_id)`, and `get_sequel_mal_id(mal_id)` traverse typed `PREQUEL`/`SEQUEL`/`SIDE_STORY`/`PARENT`/`SPIN_OFF` edges in `franchise_links` for Related Anime directories, `windows/series_profile.py`, and SmartPlay end-of-season sequel transitions.
-  6. **Filler Episode Tagging, Skip Times & Broadcast Schedules (`filler_ranges`, `schedule_ids`)**:
-     - `endpoints/anime_filler.py` and `database.get_mapping_filler_map(mal_id)` read `filler_ranges` (`ep_start`, `ep_end`, `filler_type`) offline before any AnimeFillerList HTTP fallback, powering episode filler badges and player filler auto-skip.
-     - `endpoints/introdb.py` and `endpoints/anime_skip.py` resolve cross-platform IDs (`thetvdb_id`, `themoviedb_id`, `imdb_id`, `anidb_id`) from `mappings.db` for 3-tier intro/outro skip timestamp lookups.
-     - `AnimeSchedule.py` and `routes/tools.py` query `schedule_ids` (`syobocal_tid`, `annict_id`) for Japanese broadcast schedule correlation.
-  7. **Offline FTS5 Search & Seasonal/Year Catalogue Browsing (`anime_fts`, `year`, `anime_season`, `genres`, `studios`, `start_date`)**:
-     - `database.search_mappings_offline()`, `browse_mappings_by_year_season()`, and `get_mapping_years()` query `anime_fts` (`MATCH`) and composite indexes on `anime` to power offline title search and `routes/search.py:BROWSE_YEAR_SEASON`.
+## 1. Primary Purpose & Consumer Contracts
+Full contracts: [docs/AGENTS_CONSUMERS_AND_SCHEMA.md §1](docs/AGENTS_CONSUMERS_AND_SCHEMA.md). Never-violate invariants:
+- `database.anime.kanso` is the offline ID-interconnect, seasonal/episode routing, and metadata correlation engine; `dist/anime_mappings.db.xz` syncs to `control.mappingDB` (daily) and slim `v2.9` `dist/anime_metadata.db.xz` to `control.metadataDB` (weekly / on `content_sha256` change) via `manifest.json` on the `latest` release.
+- **Don't** rename, drop, or retype any column/table consumed by `plugin.video.kanso` (`database.py`, `player.py`, `playback.py`, `divide_flavors.py`, `part_filter.py`, `source_utils.py`, `anime_filler.py`) without updating the consumer contract doc and the consumers in lockstep.
+- **Do** finalize every published DB with `PRAGMA journal_mode = DELETE`, `ANALYZE`, and `VACUUM` — consumers open them strictly read-only (`file:...db?mode=ro`) and must never need `-wal`/`-shm` sidecars.
 
-## 2. Active-Only Upstream Source Vetting Protocol
-- **Mandatory Upstream Liveness Audit**: Only integrate or query upstream data sources that are actively maintained and updated. Before adding any aggregator or dataset, verify via the GitHub API or upstream headers that `archived == false` and commits/releases are current.
-- **Permanently Retired Sources (Never Re-Introduce)**:
-  - `manami-project/anime-offline-database` — Archived on `2026-07-04` (read-only at release `2026-27`). Never use as a primary source for catalog discovery or volatile metadata.
-  - `eliasbenb/PlexAniBridge-Mappings` — Archived on `2026-04-05`. Replaced by its active official v3 successor **`anibridge/anibridge-mappings`** (`https://github.com/anibridge/anibridge-mappings/releases/tag/v3`).
-  - `MALSync/MAL-Sync-Backup` (GitHub raw) — Dead (`HTTP 451` DMCA takedown). Use `anibridge/anibridge-mappings` v3, `Anime-Lists/anime-lists` XML, and live `api.ani.zip` / `api.malsync.moe`.
-- **Approved Active Sources (15 Per-Service Databases)**:
-  1. **AniList GraphQL API** (`https://graphql.anilist.co` — 50/page x 5-alias batching via `id_in` and `idMal_in`) -> `data/anime_metadata_anilist_catalog.db`
-  2. **Kitsu Edge API** (`https://kitsu.app/api/edge/anime?page[limit]=20&include=mappings`) -> `data/anime_metadata_kitsu_catalog.db`
-  3. **AniBridge Mappings v3** (`https://github.com/anibridge/anibridge-mappings/releases/download/v3/mappings.min.json`) -> `data/anime_metadata_anibridge_mappings.db`
-  4. **AniDB Official Daily Titles** (`https://anidb.net/api/anime-titles.xml.gz`) -> `data/anime_metadata_anidb_titles.db`
-  5. **Fribb Anime-Lists** (`https://raw.githubusercontent.com/Fribb/anime-lists/master/anime-list-full.json`) -> `data/anime_metadata_fribb_ids.db`
-  6. **ARM (`kawaiioverflow/arm`)** (`https://raw.githubusercontent.com/kawaiioverflow/arm/master/arm.json`) -> `data/anime_metadata_arm_ids.db`
-  7. **Kometa Anime-IDs** (`https://raw.githubusercontent.com/Kometa-Team/Anime-IDs/master/anime_ids.json`) -> `data/anime_metadata_kometa_ids.db`
-  8. **ScudLee Anime-Lists XML** (`https://raw.githubusercontent.com/Anime-Lists/anime-lists/master/anime-list-full.xml`) -> `data/anime_metadata_animelists_xml.db`
-  9. **Wikidata Live SPARQL** (`https://query.wikidata.org/sparql`) -> `data/anime_metadata_wikidata_ids.db`
-  10. **MAL-Dubs** (`https://raw.githubusercontent.com/MAL-Dubs/MAL-Dubs/main/data/dubInfo.json`) -> `data/anime_metadata_mal_dubs.db`
-  11. **Simkl API** (`https://api.simkl.com`) -> `data/anime_metadata_simkl_catalog.db`
-  12. **Trakt API** (`https://api.trakt.tv`) -> `data/anime_metadata_trakt_ids.db`
-  13. **AnimeFillerList** (`https://www.animefillerlist.com/shows`) -> `data/anime_metadata_filler_ranges.db`
-  14. **AniZip API** (`https://api.ani.zip/mappings`) -> `data/anime_metadata_anizip_mappings.db`
-  15. **MyAnimeList / Tenrai / Jikan v4** (`https://api.tenrai.org/v1/anime`) -> `data/anime_metadata_mal_catalog.db`
+## 2. Active-Only Upstream Source Vetting
+Full list: [docs/AGENTS_UPSTREAM_SOURCES.md](docs/AGENTS_UPSTREAM_SOURCES.md). Never-violate invariants:
+- **Don't** add any source that is archived, stale, or DMCA-dead, and never re-introduce `manami-project/anime-offline-database`, `eliasbenb/PlexAniBridge-Mappings`, or `MALSync/MAL-Sync-Backup`.
+- **Do** verify `archived == false` and current commits/releases via the GitHub API or upstream headers before adding a source, and add each new source as its own Tier-1 `data/anime_metadata_<service>_<data>.db` plus an entry in the upstream doc.
 
-## 3. Three-Tier Database Separation & Provenance Architecture
-- **Tier 1 — Standalone Per-Service Databases (`data/anime_metadata_<service>_<data>.db`)**:
-  - Always harvest 100% of each active upstream service or aggregator into its own standalone SQLite database in `data/` via `scripts/harvest_services.py` before performing any cross-source correlation.
-  - Preserve raw service schemas, localized titles, external ID mappings, episode range descriptors, and `service_meta` harvest timestamps so cross-service disagreements can be audited without re-querying remote APIs.
-- **Tier 2 — Authority-Weighted Cross-Service Correlation (`scripts/correlate_mappings.py`)**:
-  - Correlate all 15 per-service databases using `_pick_consensus()` authority weights and emit `dist/correlation_report.json` recording per-service row counts, consensus matches, and resolved conflicts.
-- **Tier 3 — Separated Interconnect vs. Slim `v2.9` Metadata Databases (`dist/`)**:
-  - `dist/anime_mappings.db` (+ `.xz`): Lean service-interconnect and seasonal/episode routing database (`anime`, `tvdb_rules`, `anime_aliases`, `franchise_links`, `schedule_ids`, `filler_ranges`, `anime_fts`, `build_meta` with `content_sha256`). Keep volatile metadata minimal.
-  - `dist/anime_metadata.db` (+ `.xz`, slim `v2.9`): Correlated metadata companion containing **only** `anime_metadata` (`title_native`, `end_date`, `synopsis`, `age_rating`, `banner_image`, `trailer_yt_id`, `country_of_origin`, `dub_status`, etc.), `external_ids` (18 service IDs), and `build_meta` (with `content_sha256`). Duplicated tables (`anime_aliases`, `franchise_links`, `filler_ranges`, `metadata_fts`) and `provenance_json` are intentionally retired to cut flash writes and archive size by >50%.
-- **Committed Baselines, Exclusion & Packfile Hygiene Policy**:
-  - **Committed Tier-1 Baselines (`data/*.db`):** The 15 per-service Tier-1 databases in `data/` are committed directly to `main` as a permanent cumulative offline baseline. Atomic `.tmp` writes with deterministic `content_sha256` gating ensure unchanged databases remain byte-identical so CI only commits modified `data/*.db` files.
-  - **Excluded Build/Cache Artifacts:** **Don't** commit `dist/`, `.cache/`, `.cache-pack/`, `.seed/`, `*.xz`, `*.tmp`, or `*.candidate.db` into Git history. Publish Tier-3 outputs exclusively via GitHub Releases (`latest` and dated `vYYYY.MM.DD` tags).
-  - **Cache Offloading & Periodic Packfile Compaction:** Store the single-file SQLite HTTP hydration cache (`api_cache.db.zst`) outside Git history in Actions Cache + the durable `cache-snapshot` prerelease. When Git packfile growth accumulates from historical `data/*.db` deltas, schedule periodic history compaction / orphan-baseline squashing while keeping `data/*.db` baselines and published GitHub Releases intact.
+## 3. Three-Tier Database Separation & Provenance
+Full architecture: [docs/AGENTS_CONSUMERS_AND_SCHEMA.md §2](docs/AGENTS_CONSUMERS_AND_SCHEMA.md). Never-violate invariants:
+- Tier 1 harvests 100% of each source into its own `data/*.db` **before** correlation; Tier 2 correlates via `_pick_consensus()` and emits `dist/correlation_report.json`; Tier 3 keeps `anime_mappings.db` (interconnect) separate from slim `anime_metadata.db` (`anime_metadata`, `external_ids`, `build_meta` only).
+- **Don't** commit `dist/`, `.cache/`, `.cache-pack/`, `.seed/`, `*.xz`, `*.tmp`, or `*.candidate.db`. **Do** commit Tier-1 `data/*.db` baselines with atomic `.tmp` writes and `content_sha256` gating so unchanged DBs stay byte-identical.
 
 ## 4. Full Historical & Current Catalog Completeness
 - **No Historical Era Starvation (`mal_id < 55000`)**: Never hard-exclude pre-2023 or finished historical anime (`mal_id < 55000`) from API hydration or correlation. Use tiered priority queues (airing/recent missing IDs first, followed by historical catalog entries missing IDs, dates, or titles) so 100% of past and present anime are populated.
