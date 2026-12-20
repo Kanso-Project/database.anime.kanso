@@ -83,9 +83,10 @@ jobs:
         if: hashFiles('.cache-pack/api_cache.db.zst') == ''
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
         run: |
           mkdir -p .cache-pack
-          if gh release download cache-snapshot -R "${{ github.repository }}" -p "api_cache.db.zst" -D .cache-pack 2>/dev/null; then
+          if gh release download cache-snapshot -R "$GH_REPO" -p "api_cache.db.zst" -D .cache-pack 2>/dev/null; then
             echo "Restored durable api_cache.db.zst from 'cache-snapshot' release."
           else
             echo "No durable 'cache-snapshot' release found yet."
@@ -116,9 +117,10 @@ jobs:
       - name: Fetch Latest Seed Database & Prior Manifest
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
         run: |
           mkdir -p .seed
-          if gh release download latest -R "${{ github.repository }}" -p "anime_mappings.db" -D .seed 2>/dev/null; then
+          if gh release download latest -R "$GH_REPO" -p "anime_mappings.db" -D .seed 2>/dev/null; then
             echo "Fetched seed DB from rolling 'latest' release."
           elif [ -f anime_mappings.db ]; then
             cp anime_mappings.db .seed/anime_mappings.db
@@ -126,7 +128,7 @@ jobs:
           else
             echo "No prior seed DB found; building cleanly from upstream datasets."
           fi
-          gh release download latest -R "${{ github.repository }}" -p "manifest.json" -D .seed 2>/dev/null || true
+          gh release download latest -R "$GH_REPO" -p "manifest.json" -D .seed 2>/dev/null || true
 
       - name: Harvest Active Per-Service Databases & Correlate anime_mappings.db
         env:
@@ -233,22 +235,23 @@ jobs:
         if: success() && hashFiles('.cache-pack/api_cache.db.zst') != ''
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
           FULL_SEED: ${{ inputs.full_seed }}
         run: |
           DAY_OF_WEEK="$(date -u +%u)"
           HAS_SNAPSHOT=0
-          if gh release view cache-snapshot -R "${{ github.repository }}" >/dev/null 2>&1; then
+          if gh release view cache-snapshot -R "$GH_REPO" >/dev/null 2>&1; then
             HAS_SNAPSHOT=1
           fi
           if [ "${HAS_SNAPSHOT}" = "0" ] || [ "${FULL_SEED}" = "true" ] || [ "${DAY_OF_WEEK}" = "7" ]; then
             if [ "${HAS_SNAPSHOT}" = "1" ]; then
-              gh release upload cache-snapshot .cache-pack/api_cache.db.zst --clobber -R "${{ github.repository }}"
+              gh release upload cache-snapshot .cache-pack/api_cache.db.zst --clobber -R "$GH_REPO"
             else
               gh release create cache-snapshot .cache-pack/api_cache.db.zst \
                 --prerelease \
                 --title "Kanso API Cache Snapshot (Durable CI Backup)" \
                 --notes "Automated durable SQLite api_cache.db.zst backup used by GitHub Actions if ephemeral cache expires." \
-                -R "${{ github.repository }}"
+                -R "$GH_REPO"
             fi
             echo "Mirrored .cache-pack/api_cache.db.zst to rolling prerelease 'cache-snapshot'."
           else
@@ -257,6 +260,8 @@ jobs:
 
       - name: Commit Changed Source Databases to main
         if: success()
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
           set -euo pipefail
           OVERSIZED=0
@@ -280,29 +285,30 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git commit --no-gpg-sign -m "chore(data): update per-service source databases (${DATE_TAG})"
-          git pull --rebase origin "${{ github.event.repository.default_branch }}"
-          git push origin "HEAD:${{ github.event.repository.default_branch }}"
+          git pull --rebase origin "$DEFAULT_BRANCH"
+          git push origin "HEAD:$DEFAULT_BRANCH"
 
       - name: Publish Rolling 'latest' & Dated Snapshot GitHub Releases
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
         run: |
           DATE_TAG="v$(date -u +%Y.%m.%d)"
           cat dist/RELEASE_NOTES.md
 
           # Update rolling 'latest' release cleanly
-          if gh release view latest -R "${{ github.repository }}" >/dev/null 2>&1; then
-            gh release upload latest dist/anime_mappings.db dist/anime_mappings.db.xz dist/anime_metadata.db.xz dist/manifest.json dist/correlation_report.json dist/SHA256SUMS.txt dist/MD5SUMS.txt --clobber -R "${{ github.repository }}"
-            gh release edit latest --notes-file dist/RELEASE_NOTES.md -R "${{ github.repository }}"
+          if gh release view latest -R "$GH_REPO" >/dev/null 2>&1; then
+            gh release upload latest dist/anime_mappings.db dist/anime_mappings.db.xz dist/anime_metadata.db.xz dist/manifest.json dist/correlation_report.json dist/SHA256SUMS.txt dist/MD5SUMS.txt --clobber -R "$GH_REPO"
+            gh release edit latest --notes-file dist/RELEASE_NOTES.md -R "$GH_REPO"
           else
-            gh release create latest dist/anime_mappings.db dist/anime_mappings.db.xz dist/anime_metadata.db.xz dist/manifest.json dist/correlation_report.json dist/SHA256SUMS.txt dist/MD5SUMS.txt --title "Kanso Anime Mapping DB (Latest Automated Build)" --notes-file dist/RELEASE_NOTES.md -R "${{ github.repository }}"
+            gh release create latest dist/anime_mappings.db dist/anime_mappings.db.xz dist/anime_metadata.db.xz dist/manifest.json dist/correlation_report.json dist/SHA256SUMS.txt dist/MD5SUMS.txt --title "Kanso Anime Mapping DB (Latest Automated Build)" --notes-file dist/RELEASE_NOTES.md -R "$GH_REPO"
           fi
 
           # Publish/update dated immutable snapshot tag
-          if gh release view "$DATE_TAG" -R "${{ github.repository }}" >/dev/null 2>&1; then
-            gh release upload "$DATE_TAG" dist/anime_mappings.db dist/anime_mappings.db.xz dist/anime_metadata.db.xz dist/manifest.json dist/correlation_report.json dist/SHA256SUMS.txt dist/MD5SUMS.txt --clobber -R "${{ github.repository }}"
+          if gh release view "$DATE_TAG" -R "$GH_REPO" >/dev/null 2>&1; then
+            gh release upload "$DATE_TAG" dist/anime_mappings.db dist/anime_mappings.db.xz dist/anime_metadata.db.xz dist/manifest.json dist/correlation_report.json dist/SHA256SUMS.txt dist/MD5SUMS.txt --clobber -R "$GH_REPO"
           else
-            gh release create "$DATE_TAG" dist/anime_mappings.db dist/anime_mappings.db.xz dist/anime_metadata.db.xz dist/manifest.json dist/correlation_report.json dist/SHA256SUMS.txt dist/MD5SUMS.txt --title "Kanso Anime Mapping DB $DATE_TAG" --notes-file dist/RELEASE_NOTES.md -R "${{ github.repository }}"
+            gh release create "$DATE_TAG" dist/anime_mappings.db dist/anime_mappings.db.xz dist/anime_metadata.db.xz dist/manifest.json dist/correlation_report.json dist/SHA256SUMS.txt dist/MD5SUMS.txt --title "Kanso Anime Mapping DB $DATE_TAG" --notes-file dist/RELEASE_NOTES.md -R "$GH_REPO"
           fi
 
   update-readme:
@@ -325,21 +331,27 @@ jobs:
       - name: Collect Release Artifacts & Job Results
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
         run: |
           set -euo pipefail
           mkdir -p .metrics/current .metrics/previous
-          TAGS=$(gh release list -R "${{ github.repository }}" --limit 30 --json tagName -q '.[].tagName' | grep -E '^v[0-9]{4}\.[0-9]{2}\.[0-9]{2}$' | sort -r)
+          TAGS=$(gh release list -R "$GH_REPO" --limit 30 --json tagName -q '.[].tagName' | grep -E '^v[0-9]{4}\.[0-9]{2}\.[0-9]{2}$' | sort -r)
           CURRENT_TAG=$(echo "$TAGS" | sed -n '1p')
           PREVIOUS_TAG=$(echo "$TAGS" | sed -n '2p')
           echo "CURRENT_TAG=$CURRENT_TAG" >> "$GITHUB_ENV"
           echo "PREVIOUS_TAG=$PREVIOUS_TAG" >> "$GITHUB_ENV"
-          gh release download "$CURRENT_TAG" -R "${{ github.repository }}" -p manifest.json -p correlation_report.json -D .metrics/current
+          gh release download "$CURRENT_TAG" -R "$GH_REPO" -p manifest.json -p correlation_report.json -D .metrics/current
           if [ -n "$PREVIOUS_TAG" ]; then
-            gh release download "$PREVIOUS_TAG" -R "${{ github.repository }}" -p manifest.json -p correlation_report.json -D .metrics/previous
+            gh release download "$PREVIOUS_TAG" -R "$GH_REPO" -p manifest.json -p correlation_report.json -D .metrics/previous
           fi
-          gh api "repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/jobs" > .metrics/jobs.json
+          gh api "repos/$GH_REPO/actions/runs/$RUN_ID/jobs" > .metrics/jobs.json
 
       - name: Render README Metrics
+        env:
+          RUN_ID: ${{ github.run_id }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          GH_REPO: ${{ github.repository }}
         run: |
           PREV_ARGS=""
           if [ -n "${PREVIOUS_TAG:-}" ]; then
@@ -350,13 +362,15 @@ jobs:
             --current-manifest .metrics/current/manifest.json \
             --current-report .metrics/current/correlation_report.json \
             --jobs-json .metrics/jobs.json \
-            --run-id "${{ github.run_id }}" \
-            --run-url "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}" \
+            --run-id "$RUN_ID" \
+            --run-url "$RUN_URL" \
             --tag "${CURRENT_TAG}" \
-            --repo "${{ github.repository }}" \
+            --repo "$GH_REPO" \
             $PREV_ARGS
 
       - name: Commit README Metrics
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
           if git diff --quiet README.md; then
             echo "README metrics unchanged."
@@ -366,5 +380,5 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add README.md
           git commit --no-gpg-sign -m "docs(readme): refresh pipeline metrics for ${CURRENT_TAG}"
-          git pull --rebase origin "${{ github.event.repository.default_branch }}"
-          git push origin "HEAD:${{ github.event.repository.default_branch }}"
+          git pull --rebase origin "$DEFAULT_BRANCH"
+          git push origin "HEAD:$DEFAULT_BRANCH"
